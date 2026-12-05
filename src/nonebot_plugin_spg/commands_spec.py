@@ -57,6 +57,17 @@ DEFAULT_ACTIONS: dict[str, ActionSpec] = {
     "forget": ActionSpec(
         "forget", ("删除我的数据", "forget"), "dm", "user", "删除我的联系方式", ""
     ),
+    "bind": ActionSpec(
+        "bind",
+        ("绑定", "bind"),
+        "dm",
+        "user",
+        "绑定森空岛（提高配额上限）",
+        "[cred]",
+    ),
+    "unbind": ActionSpec(
+        "unbind", ("解绑", "unbind"), "dm", "user", "解除森空岛绑定", ""
+    ),
     "board": ActionSpec(
         "board", ("公告", "board"), "group", "admin", "发布本群公告", "[on|off]"
     ),

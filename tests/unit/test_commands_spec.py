@@ -83,6 +83,15 @@ def test_queue_actions_are_removed(spec):
     assert parse_message("卫戍 排队", spec) is None
 
 
+def test_bind_actions_are_available(spec):
+    parsed = parse_message("卫戍 绑定", spec)
+    assert parsed is not None
+    assert parsed.action == "bind"
+    parsed = parse_message("SPG UNBIND", spec)
+    assert parsed is not None
+    assert parsed.action == "unbind"
+
+
 async def test_help_guides_open_and_match():
     from nonebot_plugin_spg.handlers import _help
 

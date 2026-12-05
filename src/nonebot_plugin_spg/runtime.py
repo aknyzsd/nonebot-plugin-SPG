@@ -12,6 +12,7 @@ from nonebot_plugin_localstore import get_plugin_data_file
 
 from .store import Store
 from .config import plugin_config
+from .skland import verify_cred
 from .service import MatchService
 from .commands_spec import CommandSpec, build_spec
 
@@ -25,7 +26,9 @@ service = MatchService(
     room_ttl=timedelta(minutes=plugin_config.spg_room_ttl_minutes),
     pending_ttl=timedelta(minutes=plugin_config.spg_pending_ttl_minutes),
     quota_limit=plugin_config.spg_quota_per_hour,
+    bound_quota_limit=plugin_config.spg_quota_bound_per_hour,
     note_max_len=plugin_config.spg_note_max_len,
+    skland_verify=verify_cred if plugin_config.spg_skland_open else None,
 )
 
 
@@ -58,6 +61,16 @@ def remember_confirm(uid: str, action: str, room_id: int) -> None:
 
 def take_confirm(uid: str) -> PendingConfirm | None:
     pending = _pending.pop(uid, None)
+    if pending is None:
+        return None
+    if pending.expires_at <= utcnow():
+        return None
+    return pending
+
+
+def peek_confirm(uid: str) -> PendingConfirm | None:
+    """只看不取：用于多个响应器之间协商谁处理下一条消息。"""
+    pending = _pending.get(uid)
     if pending is None:
         return None
     if pending.expires_at <= utcnow():

@@ -22,6 +22,10 @@ class Config(BaseModel):
 
     # 配额
     spg_quota_per_hour: int = 3
+    spg_quota_bound_per_hour: int = 6  # 已绑定森空岛的额度
+
+    # 森空岛绑定（IdentityGate）
+    spg_skland_open: bool = True
 
     # 群内行为
     spg_recall: bool = True

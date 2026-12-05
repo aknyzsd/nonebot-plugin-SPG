@@ -126,6 +126,13 @@ _MIGRATIONS: list[str] = [
     DROP TABLE IF EXISTS spg_match;
     DROP TABLE IF EXISTS match_member;
     """,
+    """
+    CREATE TABLE skland_bind (
+        uid TEXT PRIMARY KEY,
+        account_hash TEXT NOT NULL UNIQUE,
+        bound_at TEXT NOT NULL
+    );
+    """,
 ]
 
 
@@ -487,6 +494,48 @@ class Store:
 
         return await self._run(op)
 
+    # ------------------------------------------------------------ 森空岛绑定
+
+    async def get_binding(self, uid: str) -> str | None:
+        """返回账号标识哈希；未绑定返回 None。"""
+
+        def op(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT account_hash FROM skland_bind WHERE uid = ?", (uid,)
+            ).fetchone()
+            return row["account_hash"] if row is not None else None
+
+        return await self._run(op)
+
+    async def hash_bound_by(self, account_hash: str) -> str | None:
+        """该森空岛账号已被哪个 QQ 绑定；无人绑定时返回 None。"""
+
+        def op(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
+                "SELECT uid FROM skland_bind WHERE account_hash = ?", (account_hash,)
+            ).fetchone()
+            return row["uid"] if row is not None else None
+
+        return await self._run(op)
+
+    async def set_binding(self, uid: str, account_hash: str, at: datetime) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO skland_bind (uid, account_hash, bound_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(uid) DO UPDATE SET "
+                "account_hash = excluded.account_hash, bound_at = excluded.bound_at",
+                (uid, account_hash, _iso(at)),
+            )
+
+        await self._run(op)
+
+    async def delete_binding(self, uid: str) -> bool:
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute("DELETE FROM skland_bind WHERE uid = ?", (uid,))
+            return cursor.rowcount == 1
+
+        return await self._run(op)
+
     # ------------------------------------------------------------ 清理
 
     async def forget_user(self, uid: str) -> None:
@@ -495,6 +544,7 @@ class Store:
         def op(conn: sqlite3.Connection) -> None:
             conn.execute("DELETE FROM member WHERE uid = ?", (uid,))
             conn.execute("DELETE FROM consent WHERE uid = ?", (uid,))
+            conn.execute("DELETE FROM skland_bind WHERE uid = ?", (uid,))
 
         await self._run(op)
 

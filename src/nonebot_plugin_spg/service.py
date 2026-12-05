@@ -6,9 +6,10 @@
 from __future__ import annotations
 
 import re
+import hashlib
 import secrets
 from datetime import datetime, timezone, timedelta
-from collections.abc import Callable
+from collections.abc import Callable, Awaitable
 
 from .model import (
     Room,
@@ -21,6 +22,7 @@ from .model import (
     ReportReason,
 )
 from .store import Store
+from .skland import SklandError, SklandAccount
 
 CONSENT_VERSION = "2026-11-10"
 QUOTA_LIMIT = 3
@@ -56,8 +58,10 @@ class MatchService:
         room_ttl: timedelta = timedelta(minutes=30),
         pending_ttl: timedelta = timedelta(minutes=5),
         quota_limit: int = QUOTA_LIMIT,
+        bound_quota_limit: int = 6,
         note_max_len: int = 40,
         clock: Callable[[], datetime] = _utcnow,
+        skland_verify: Callable[[str], Awaitable[SklandAccount]] | None = None,
     ) -> None:
         self.store = store
         self.code_pattern = re.compile(code_regex)
@@ -65,8 +69,10 @@ class MatchService:
         self.room_ttl = room_ttl
         self.pending_ttl = pending_ttl
         self.quota_limit = quota_limit
+        self.bound_quota_limit = bound_quota_limit
         self.note_max_len = note_max_len
         self.clock = clock
+        self.skland_verify = skland_verify
 
     # ------------------------------------------------------------ 校验
 
@@ -111,10 +117,49 @@ class MatchService:
     async def quota_used(self, uid: str) -> int:
         return await self.store.count_quota(uid, self.quota_since())
 
+    async def is_skland_bound(self, uid: str) -> bool:
+        return await self.store.get_binding(uid) is not None
+
+    async def quota_limit_for(self, uid: str) -> int:
+        """IdentityGate：已绑定森空岛的用户额度更高，未绑定走基础额度。"""
+        if await self.is_skland_bound(uid):
+            return max(self.bound_quota_limit, self.quota_limit)
+        return self.quota_limit
+
     async def ensure_quota(self, uid: str) -> None:
         used = await self.quota_used(uid)
-        if used >= self.quota_limit:
+        if used >= await self.quota_limit_for(uid):
+            binding_available = self.skland_verify is not None
+            if binding_available and not await self.is_skland_bound(uid):
+                raise SpgError("error.quota_need_bind", limit=self.quota_limit, hours=1)
             raise SpgError("error.quota_exceeded", limit=self.quota_limit, hours=1)
+
+    # ------------------------------------------------------------ 森空岛绑定
+
+    async def skland_bind(self, uid: str, cred: str) -> str:
+        """校验 cred 并绑定森空岛，返回账号昵称（哈希入库，凭据即弃）。"""
+        await self.require_consent(uid)
+        if await self.is_skland_bound(uid):
+            raise SpgError("error.skland_bind_exists")
+        if self.skland_verify is None:
+            raise SpgError("error.skland_unavailable")
+
+        try:
+            account = await self.skland_verify(cred)
+        except SklandError as error:
+            raise SpgError("error.skland_verify_failed", reason=str(error)) from error
+        account_hash = hashlib.sha256(account.uid.encode()).hexdigest()
+
+        taken_by = await self.store.hash_bound_by(account_hash)
+        if taken_by is not None and taken_by != uid:
+            raise SpgError("error.skland_account_taken")
+
+        await self.store.set_binding(uid, account_hash, self.clock())
+        return account.nickname
+
+    async def skland_unbind(self, uid: str) -> None:
+        if not await self.store.delete_binding(uid):
+            raise SpgError("error.skland_not_bound")
 
     # ------------------------------------------------------------ 开房
 
@@ -332,7 +377,7 @@ class MatchService:
             hosted=hosted,
             joined=joined,
             quota_used=await self.quota_used(uid),
-            quota_limit=self.quota_limit,
+            quota_limit=await self.quota_limit_for(uid),
         )
 
     # ------------------------------------------------------------ 过期

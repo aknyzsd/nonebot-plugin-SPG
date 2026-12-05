@@ -285,11 +285,14 @@ B 已加入。剩余空位 1。
 - 房间不再绑定群，报名可以来自任意群；联系方式只在私聊交换。
 - 群内公告只显示全局聚合数字，管理员开关只影响本群入口与公告，不影响别人匹配。
 
-### 7.5 森空岛绑定（P2，先留接口）
+### 7.5 森空岛绑定（v0.2.0 已实现）
 
 - 目的：给「1 小时 3 次」之上再加一道门槛，提高批量小号作恶成本。
-- 形式：`IdentityGate.can_match(uid) -> bool`，P0 是纯计数器，P2 换成「超额需绑定森空岛」。
-- 只存「绑定状态 + 账号标识哈希 + 绑定时间」，不存登录凭据，不落日志。
+- 实现：`IdentityGate` 落在 `MatchService.ensure_quota`——未绑定的用户超限时报 `error.quota_need_bind`（提示去绑定），已绑定的用户额度提升为 `spg_quota_bound_per_hour`（默认 6 次/小时），再超限才是 `error.quota_exceeded`。`spg_skland_open=false` 或注入不了校验器时退回普通超限文案。
+- 校验流程（`skland.py`）：`POST /web/v1/auth/refresh` 换取签名 token → 按社区 sign-header 规则（HMAC-SHA256 + MD5）签名 → `GET /api/v1/game/player/binding` 取 `appCode == "arknights"` 的 `uid` 与昵称。
+- 存储：只存「绑定状态 + 账号标识哈希（SHA-256）+ 绑定时间」，表 `skland_bind`，`account_hash` 唯一——一个森空岛账号只能绑一个 QQ。**不存登录凭据，cred 与临时 token 用完即弃、不落日志。**
+- 命令：`bind`（绑定/bind）与 `unbind`（解绑/unbind），仅私聊。绑定是两步流程：先发「卫戍 绑定」，再私聊粘贴 cred（等待态期间任何非命令私聊都当作 cred）。
+- 删除：`forget_user`（删除我的数据）与 `unbind` 都会清掉绑定行。
 - 它不是房号校验：绑定了也不能证明房号真实存在。
 
 ## 8. 规则与约束
@@ -336,8 +339,9 @@ B 已加入。剩余空位 1。
 | `spg_room_ttl_minutes` | 30 | 房间存活 |
 | `spg_pending_ttl_minutes` | 5 | 待确认超时 |
 | `spg_retain_hours` | 24 | 成团记录保留 |
-| `spg_open_rate` | `2/10min` | 开房频率 |
-| `spg_join_rate` | `3/10min` | 报名频率 |
+| `spg_quota_per_hour` | `3` | 基础配额（未绑定森空岛） |
+| `spg_quota_bound_per_hour` | `6` | 已绑定森空岛的配额 |
+| `spg_skland_open` | `true` | 森空岛绑定功能开关 |
 | `spg_board_interval_minutes` | 30 | 公告板间隔 |
 | `spg_recall` | `true` | 是否撤回群内触发消息 |
 | `spg_default_contact` | `qq` | 默认联系方式可见性 |
@@ -364,6 +368,7 @@ src/nonebot_plugin_spg/
 ├── store.py         # SQLite 仓储、迁移、purge、forget
 ├── service.py       # 开房/确认/报名/满员/关闭/取消/上报（纯逻辑）
 ├── privacy.py       # 同意文案、名单渲染、打码
+├── skland.py        # 森空岛 cred 校验与账号标识（sign-header 签名）
 ├── handlers.py      # 薄 handler：作用域判定 → id 派发
 ├── group_guard.py   # 群内撤回、私聊引导、管理员公告
 └── jobs.py          # 过期扫描与 24h 清理
@@ -388,13 +393,14 @@ tests/
 - `invite`：整条邀请文案解析（房号 / 四字难度 / 空位 / 备注），成团时原样转发原文。
 - B8 改名：包目录、`pyproject.toml`（name / urls / bumpversion / plugin 列表）、`uv.lock`、README 全部落到 `nonebot-plugin-spg`。
 - 测试：命令解析、邀请解析、服务状态机、自动匹配、加载冒烟。
+- v0.2.0 森空岛绑定：`skland.py`（cred 校验 + sign-header 签名）、`skland_bind` 表（迁移 v6）、`bind`/`unbind` 命令、IdentityGate 配额门槛（未绑定 3 次/小时提示绑定，已绑定 6 次/小时）、单测覆盖绑定流程 / 哈希唯一 / 额度 / MockTransport 校验。
 
 ### 待办
 
 | 阶段 | 内容 |
 | --- | --- |
 | P1 收尾 | 文案覆盖表、`nonebug` 端到端（当前环境装不上，需换环境补） |
-| P2 | 森空岛绑定（`IdentityGate`）、黑名单、统计看板、赛季阶段自动提示 |
+| P2 | 黑名单、统计看板、赛季阶段自动提示；房主/队友粘贴身份区分（可用森空岛绑定状态） |
 
 ## 13. 测试要点
 

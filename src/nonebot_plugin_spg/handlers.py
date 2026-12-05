@@ -20,6 +20,7 @@ from .runtime import (
     mask,
     spec,
     service,
+    peek_confirm,
     take_confirm,
     clear_confirm,
     group_enabled,
@@ -59,6 +60,18 @@ ERROR_TEXT: dict[str, str] = {
     "error.report_own": "不能上报自己的房间。",
     "error.already_reported": "你已经上报过这个房间了。",
     "error.quota_exceeded": "已达 1 小时 3 次上限，请稍后再试。",
+    "error.quota_need_bind": (
+        "已达 1 小时 3 次上限。发送「卫戍 绑定」绑定森空岛账号，可把上限提升到 6 次。"
+    ),
+    "error.skland_bind_exists": "你已经绑定过森空岛账号了。",
+    "error.skland_account_taken": (
+        "这个森空岛账号已被其他 QQ 绑定，请先在对方那里解绑。"
+    ),
+    "error.skland_not_bound": "你还没有绑定森空岛账号。",
+    "error.skland_verify_failed": (
+        "森空岛校验失败：cred 无效或已过期，请重新获取后再试。"
+    ),
+    "error.skland_unavailable": "森空岛绑定功能当前未开启。",
     "error.lianji_closed": "当前为修订期，联合模拟已关闭。",
     "error.no_open_room": (
         "当前没有任何可加入的空位。可以稍后再试，或自己粘贴邀请开房。"
@@ -139,6 +152,10 @@ async def _is_confirm(event: Event) -> bool:
     pending = take_confirm(event.get_user_id())
     if pending is None:
         return False
+    if pending.action == "skland_cred":
+        # cred 等待态：任何文本都交给森空岛绑定流程，「确认」也不例外。
+        remember_confirm(event.get_user_id(), pending.action, pending.room_id)
+        return False
     remember_confirm(event.get_user_id(), pending.action, pending.room_id)
     return True
 
@@ -146,6 +163,42 @@ async def _is_confirm(event: Event) -> bool:
 command = on_message(rule=Rule(_is_command), priority=5, block=True)
 confirm = on_message(rule=Rule(_is_confirm), priority=6, block=True)
 invite = on_message(rule=Rule(_is_invite), priority=4, block=True)
+
+
+async def _is_skland_cred(event: Event) -> bool:
+    """绑定第二步：等待用户私聊粘贴森空岛 cred。"""
+    if getattr(event, "group_id", None) is not None:
+        return False
+    pending = peek_confirm(event.get_user_id())
+    if pending is None or pending.action != "skland_cred":
+        return False
+    # 用户改了主意想下别的命令时，让命令优先。
+    if parse_message(event.get_plaintext(), spec) is not None:
+        return False
+    return True
+
+
+skland_cred = on_message(rule=Rule(_is_skland_cred), priority=6, block=True)
+
+
+@skland_cred.handle()
+async def _handle_skland_cred(bot: Bot, event: Event) -> None:
+    uid = event.get_user_id()
+    if take_confirm(uid) is None:  # pragma: no cover - 规则已过滤
+        return
+    cred = event.get_plaintext().strip()
+    if cred.casefold() in ("取消", "cancel"):
+        await skland_cred.finish("已放弃绑定。")
+    try:
+        nickname = await service.skland_bind(uid, cred)
+    except SpgError as error:
+        logger.info(f"spg: {error.code} uid={mask(uid)}")
+        await skland_cred.finish(ERROR_TEXT.get(error.code, "操作失败，请稍后再试。"))
+    limit = await service.quota_limit_for(uid)
+    await skland_cred.finish(
+        f"已绑定森空岛账号「{nickname or '未知'}」。\n"
+        f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。"
+    )
 
 
 @command.handle()
@@ -406,7 +459,15 @@ async def _status(
     group_key: str,
 ) -> str:
     status = await service.status(uid)
-    lines = [f"本小时已用 {status.quota_used}/{status.quota_limit} 次"]
+    bound = await service.is_skland_bound(uid)
+    lines = [
+        f"本小时已用 {status.quota_used}/{status.quota_limit} 次"
+        + (
+            "（森空岛已绑定）"
+            if bound
+            else "（森空岛未绑定，发送「卫戍 绑定」提升上限）"
+        )
+    ]
     for room in status.hosted:
         lines.append(f"我开的：#{room.id} {room.difficulty_display}")
         lines.append(f"  空位 {room.remaining} · 房号 {room.code}")
@@ -497,6 +558,9 @@ async def _help(
         "  跨级会私聊问你是否加入；"
         "难度：入门/标准/险境/绝境/终极，或 n1–n5；不填则不限",
         "",
+        "【森空岛绑定】发送「卫戍 绑定」后，按提示私聊粘贴 cred；",
+        "  绑定后配额上限从 3 次/小时提升到 6 次；「卫戍 解绑」可解除。",
+        "",
         "【其余命令】",
     ]
     for action_id, action in spec.actions.items():
@@ -535,6 +599,47 @@ async def _switch(
     return "本群入口已开启。" if enabled else "本群入口已关闭。"
 
 
+async def _bind(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    if not plugin_config.spg_skland_open:
+        raise SpgError("error.skland_unavailable")
+    if await service.is_skland_bound(uid):
+        raise SpgError("error.skland_bind_exists")
+    if parsed.args:
+        # 短 cred 可以直接跟在命令后面；长 cred 走两步。
+        nickname = await service.skland_bind(uid, " ".join(parsed.args))
+        limit = await service.quota_limit_for(uid)
+        return (
+            f"已绑定森空岛账号「{nickname or '未知'}」。\n"
+            f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。"
+        )
+    remember_confirm(uid, "skland_cred", 0)
+    return (
+        "绑定森空岛可以提升配额上限。\n"
+        "下一步：直接私聊发送你的森空岛 cred（登录 skland.com 后，"
+        "从浏览器请求头里复制，获取方式见插件 README）。\n"
+        "发送「取消」放弃绑定。"
+    )
+
+
+async def _unbind(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    await service.skland_unbind(uid)
+    return "已解除森空岛绑定，配额恢复为基础上限。"
+
+
 _HANDLERS = {
     "join": _join,
     "match": _match,
@@ -544,6 +649,8 @@ _HANDLERS = {
     "report": _report,
     "privacy": _privacy,
     "forget": _forget,
+    "bind": _bind,
+    "unbind": _unbind,
     "help": _help,
     "board": _board,
     "switch": _switch,
