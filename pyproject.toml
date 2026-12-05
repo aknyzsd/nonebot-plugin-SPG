@@ -1,6 +1,6 @@
 [project]
 name = "nonebot-plugin-spg"
-version = "0.1.0"
+version = "0.2.0"
 description = "私聊匹配「卫戍协议」联合模拟队友的 NoneBot 插件"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -46,7 +46,7 @@ build-backend = "uv_build"
 
 
 [tool.bumpversion]
-current_version = "0.1.0"
+current_version = "0.2.0"
 commit = true
 message = "release: bump version from {current_version} to {new_version}"
 tag = true
