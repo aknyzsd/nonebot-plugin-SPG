@@ -278,10 +278,14 @@ async def _fetch_cred(client: httpx.AsyncClient, grant_code: str) -> dict[str, o
                 f"https://zonai.skland.com{path}",
                 json={"code": grant_code, "kind": 1},
             )
-            payload = response.json()
+            result = response.json()
         except (httpx.HTTPError, ValueError) as error:
             last_error = SklandError(f"森空岛扫码换取 cred 请求失败: {error}")
             continue
+        if not isinstance(result, dict):
+            last_error = SklandError("森空岛扫码换取 cred 响应不是 JSON 对象")
+            continue
+        payload = result
         try:
             return _skland_expect_ok(payload)
         except SklandError as error:

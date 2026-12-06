@@ -655,12 +655,14 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") 
     """后台轮询扫码状态；结果只走私聊，cred 用完即弃。"""
     try:
         async with new_client() as client:
+
+            async def _notify_scanned() -> None:
+                await send_private(bot, int(uid), "已扫码，请在 App 上确认登录。")
+
             cred = await complete_scan_login(
                 scan_id,
                 timeout=float(plugin_config.spg_qr_timeout_seconds),
-                on_scanned=lambda: send_private(
-                    bot, int(uid), "已扫码，请在 App 上确认登录。"
-                ),
+                on_scanned=_notify_scanned,
                 client=client,
             )
         nickname = await service.skland_bind(uid, cred)

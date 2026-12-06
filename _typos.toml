@@ -1,0 +1,3 @@
+# 森空岛 appCode 等十六进制常量里会出现 "ba" 这类两字母片段，属误报。
+[default.extend-words]
+ba = "ba"

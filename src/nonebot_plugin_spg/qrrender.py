@@ -19,7 +19,7 @@ def render_qr_png(text: str, *, box_size: int = 8) -> bytes | None:
     qr.make(fit=True)
     image = qr.make_image(fill_color="black", back_color="white")
     buffer = BytesIO()
-    image.save(buffer, format="PNG")
+    image.save(buffer, format="PNG")  # pyright: ignore[reportCallIssue]
     return buffer.getvalue()
 
 
