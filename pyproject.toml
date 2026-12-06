@@ -87,7 +87,7 @@ executionEnvironments = [
 typeCheckingMode = "standard"
 disableBytesTypePromotions = true
 
-[tool.pytest]
+[tool.pytest.ini_options]
 addopts = [
   "--import-mode=prepend", # 导入模式
   "--strict-markers",      # 严格标记模式

@@ -8,6 +8,10 @@
 from __future__ import annotations
 
 import asyncio
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .runtime import QrSession
 
 from nonebot import logger, on_message
 from nonebot.rule import Rule
@@ -18,7 +22,13 @@ from nonebot_plugin_alconna import UniMessage
 from .model import Room, SpgError, Difficulty, RoomStatus, ReportReason
 from .config import plugin_config
 from .invite import parse_invite
-from .skland import SklandError, qr_link, create_scan_login, complete_scan_login
+from .skland import (
+    SklandError,
+    qr_link,
+    new_client,
+    create_scan_login,
+    complete_scan_login,
+)
 from .privacy import CONSENT_TEXT, roster_text
 from .runtime import (
     mask,
@@ -46,13 +56,16 @@ from .commands_spec import ParsedCommand, parse_message
 
 CONFIRM_WORDS = {"确认", "同意", "是", "ok", "yes"}
 
+_ROOT = spec.roots[0]
+
 ERROR_TEXT: dict[str, str] = {
+    # 模板支持 {root}（根词）与 SpgError.params 插值。
     "error.bad_code": "房号格式不对，请检查后重发。",
     "error.bad_seats": "空位数只能是 0-3。",
-    "error.note_too_long": "备注太长了。",
+    "error.note_too_long": "备注太长了，最多 {max} 字。",
     "error.need_consent": CONSENT_TEXT,
     "error.code_in_use": "这个房号正在使用中，换一个或等它过期。",
-    "error.pending_exists": "你有一个待确认的房间，先回复「确认」或「取消」。",
+    "error.pending_exists": "你有一个待确认的房间，先回复「确认」或「{root} 取消」。",
     "error.room_exists": "你已经有一个进行中的房间。",
     "error.not_host": "只有房主能做这个操作。",
     "error.not_pending": "这个房间不在待确认状态。",
@@ -64,12 +77,13 @@ ERROR_TEXT: dict[str, str] = {
     "error.room_full": "房间刚好满了。",
     "error.room_missing": "找不到这个房间。",
     "error.not_member": "你不在这个房间里。",
-    "error.host_use_close": "房主请用「关闭」。",
+    "error.host_use_close": "房主请用「{root} 关闭」。",
     "error.report_own": "不能上报自己的房间。",
     "error.already_reported": "你已经上报过这个房间了。",
-    "error.quota_exceeded": "已达 1 小时 3 次上限，请稍后再试。",
+    "error.quota_exceeded": "已达 1 小时 {limit} 次上限，请稍后再试。",
     "error.quota_need_bind": (
-        "已达 1 小时 3 次上限。发送「卫戍 绑定」绑定森空岛账号，可把上限提升到 6 次。"
+        "已达 1 小时 {limit} 次上限。发送「{root} 绑定」绑定森空岛账号，"
+        "可把上限提升到 {bound_limit} 次。"
     ),
     "error.skland_bind_exists": "你已经绑定过森空岛账号了。",
     "error.skland_account_taken": (
@@ -85,6 +99,17 @@ ERROR_TEXT: dict[str, str] = {
         "当前没有任何可加入的空位。可以稍后再试，或自己粘贴邀请开房。"
     ),
 }
+
+
+def _error_text(error: SpgError) -> str:
+    """把 SpgError 渲染成文案：支持 {root} 与业务参数插值。"""
+    template = ERROR_TEXT.get(error.code, "操作失败，请稍后再试。")
+    params = {**error.params, "root": _ROOT}
+    try:
+        return template.format(**params)
+    except (KeyError, IndexError, ValueError):
+        logger.warning(f"spg: 错误文案渲染失败 {error.code}")
+        return template
 
 
 def _usage(action_id: str) -> str:
@@ -191,7 +216,10 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
     if action.role in ("admin", "superuser") and not await is_group_admin(bot, event):
         return
 
-    group_key = f"{event.get_session_id()}"
+    # 群内状态（开关/公告冷却）按群号记；私聊用不到这两个状态，给空串即可。
+    group_key = str(getattr(event, "group_id", "") or "")
+    if in_group and not group_key:  # pragma: no cover - 群消息一定带 group_id
+        group_key = event.get_session_id()
     if in_group and not group_enabled(group_key):
         return
 
@@ -201,7 +229,7 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
         )
     except SpgError as error:
         logger.info(f"spg: {error.code} uid={mask(uid)}")
-        reply = ERROR_TEXT.get(error.code, "操作失败，请稍后再试。")
+        reply = _error_text(error)
         if error.code == "error.need_consent":
             remember_confirm(uid, "consent", 0)
     if reply:
@@ -223,10 +251,14 @@ async def _handle_confirm(bot: Bot, event: Event) -> None:
         try:
             room = await service.join(uid, pending.room_id, _nickname(event))
         except SpgError as error:
-            await confirm.finish(ERROR_TEXT.get(error.code, "操作失败，请稍后再试。"))
+            await confirm.finish(_error_text(error))
         await confirm.finish(await _after_join(bot, room, uid))
 
-    room = await service.confirm(uid, pending.room_id)
+    try:
+        room = await service.confirm(uid, pending.room_id)
+    except SpgError as error:
+        logger.info(f"spg: {error.code} uid={mask(uid)}")
+        await confirm.finish(_error_text(error))
     await confirm.finish(
         f"已创建：{room.difficulty_display} · 空位 {room.remaining} · "
         f"房号 {room.code}\n"
@@ -297,7 +329,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         logger.info(f"spg: {error.code} uid={mask(uid)}")
         if error.code == "error.need_consent":
             remember_confirm(uid, "consent", 0)
-        text = ERROR_TEXT.get(error.code, "操作失败，请稍后再试。")
+        text = _error_text(error)
         if in_group:
             await send_private(bot, int(uid), text)
             return
@@ -377,7 +409,7 @@ def _match_offer_text(room: Room, wanted: Difficulty) -> str:
     return (
         f"没有找到「{wanted.label}」的空位。\n"
         f"找到一个「{room.difficulty_display}」的房间：空位 {room.remaining}。\n"
-        "要加入吗？回复「确认」加入，回复「取消」放弃。"
+        f"要加入吗？回复「确认」加入，发送「{_ROOT} 取消」或其他内容放弃。"
     )
 
 
@@ -435,7 +467,7 @@ async def _status(
         + (
             "（森空岛已绑定）"
             if bound
-            else "（森空岛未绑定，发送「卫戍 绑定」提升上限）"
+            else f"（森空岛未绑定，发送「{_ROOT} 绑定」提升上限）"
         )
     ]
     for room in status.hosted:
@@ -528,8 +560,8 @@ async def _help(
         "  跨级会私聊问你是否加入；"
         "难度：入门/标准/险境/绝境/终极，或 n1–n5；不填则不限",
         "",
-        "【森空岛绑定】发送「卫戍 绑定」，用鹰角网络 / 森空岛 App 扫码即可；",
-        "  绑定后配额上限从 3 次/小时提升到 6 次；「卫戍 解绑」可解除。",
+        f"【森空岛绑定】发送「{_ROOT} 绑定」，用鹰角网络 / 森空岛 App 扫码即可；",
+        f"  绑定后配额上限提升；「{_ROOT} 解绑」可解除。",
         "",
         "【其余命令】",
     ]
@@ -594,14 +626,16 @@ async def _bind(
 
     if qr_session(uid) is not None:
         return (
-            "扫码登录进行中，请用鹰角网络 / 森空岛 App 扫码并确认，或发送「取消」放弃。"
+            "扫码登录进行中，请用鹰角网络 / 森空岛 App 扫码并确认，"
+            f"或发送「{_ROOT} 取消」放弃。"
         )
 
     scan_id = await create_scan_login()
     qr_text = (
         "请用鹰角网络 / 森空岛 App 扫描二维码，并在 App 里确认登录。\n"
         f"二维码约 {plugin_config.spg_qr_timeout_seconds // 60} 分钟有效，"
-        "完成后我会私聊你结果；发送「取消」放弃。"
+        "完成后我会私聊你结果；"
+        f"发送「{_ROOT} 取消」放弃。"
     )
     png = render_qr_png(qr_link(scan_id))
     message = UniMessage()
@@ -613,20 +647,22 @@ async def _bind(
     await message.send(bot=bot)
 
     session = register_qr(uid, scan_id)
-    session.task = asyncio.create_task(_qr_bind_flow(uid, scan_id, bot))
+    session.task = asyncio.create_task(_qr_bind_flow(uid, scan_id, bot, session))
     return ""
 
 
-async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot) -> None:
+async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") -> None:
     """后台轮询扫码状态；结果只走私聊，cred 用完即弃。"""
     try:
-        cred = await complete_scan_login(
-            scan_id,
-            timeout=float(plugin_config.spg_qr_timeout_seconds),
-            on_scanned=lambda: send_private(
-                bot, int(uid), "已扫码，请在 App 上确认登录。"
-            ),
-        )
+        async with new_client() as client:
+            cred = await complete_scan_login(
+                scan_id,
+                timeout=float(plugin_config.spg_qr_timeout_seconds),
+                on_scanned=lambda: send_private(
+                    bot, int(uid), "已扫码，请在 App 上确认登录。"
+                ),
+                client=client,
+            )
         nickname = await service.skland_bind(uid, cred)
         limit = await service.quota_limit_for(uid)
         await send_private(
@@ -639,7 +675,7 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot) -> None:
         return
     except SpgError as error:
         logger.info(f"spg: {error.code} uid={mask(uid)} {dict(error.params)}")
-        text = ERROR_TEXT.get(error.code, "森空岛登录未完成，请稍后重试。")
+        text = _error_text(error)
         if error.code == "error.skland_verify_failed":
             reason = str(error.params.get("reason") or "")
             if reason:
@@ -649,7 +685,7 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot) -> None:
         logger.info(f"spg: skland qr uid={mask(uid)} {error}")
         await send_private(bot, int(uid), str(error))
     finally:
-        drop_qr(uid)
+        drop_qr(uid, session)
 
 
 async def _unbind(

@@ -12,7 +12,8 @@ import asyncio
 
 import httpx
 import pytest
-from test_service import Clock, _open_room
+from helpers import Clock
+from helpers import open_room as _open_room
 
 from nonebot_plugin_spg.model import SpgError, RoomStatus
 from nonebot_plugin_spg.store import Store

@@ -10,7 +10,7 @@ from nonebot import logger
 from nonebot.adapters import Bot, Event
 
 from .config import plugin_config
-from .runtime import mask
+from .runtime import mask, spec
 from .commands_spec import ActionSpec
 
 
@@ -44,7 +44,8 @@ async def handle_misplaced(bot: Bot, event: Event, action: ActionSpec) -> None:
         recalled = await recall_message(bot, event)
 
     hint = (
-        "找卫戍协议队友请私聊我，群里不显示房号和联系方式。\n私聊发送「帮助」查看用法。"
+        "找卫戍协议队友请私聊我，群里不显示房号和联系方式。\n"
+        f"私聊发送「{spec.roots[0]} 帮助」查看用法。"
     )
     sent = await send_private(bot, user_id, hint)
     if not recalled and not sent:
@@ -72,7 +73,8 @@ async def is_group_admin(bot: Bot, event: Event) -> bool:
 def board_text(open_count: int) -> str:
     """管理员公告：只有聚合数字。"""
     return (
-        "要找卫戍协议队友？私聊我发送「帮助」。\n"
+        "要找卫戍协议队友？私聊我发送"
+        f"「{spec.roots[0]} 帮助」。\n"
         f"当前有 {open_count} 个房间有空位可加入。"
     )
 

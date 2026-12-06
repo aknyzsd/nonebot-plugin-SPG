@@ -136,7 +136,11 @@ def register_qr(uid: str, scan_id: str) -> QrSession:
     return session
 
 
-def drop_qr(uid: str) -> None:
+def drop_qr(uid: str, session: QrSession | None = None) -> None:
+    """结束扫码会话；传入 session 时只清理自己注册的那一次，
+    避免旧任务的 finally 误删用户重新发起的新会话。"""
+    if session is not None and _qr_sessions.get(uid) is not session:
+        return
     _qr_sessions.pop(uid, None)
 
 

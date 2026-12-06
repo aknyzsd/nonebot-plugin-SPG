@@ -293,11 +293,19 @@ class Store:
 
         return await self._run(op)
 
-    async def set_status(self, room_id: int, status: RoomStatus) -> None:
+    async def set_status(
+        self, room_id: int, status: RoomStatus, expires_at: datetime | None = None
+    ) -> None:
         def op(conn: sqlite3.Connection) -> None:
-            conn.execute(
-                "UPDATE room SET status = ? WHERE id = ?", (status.value, room_id)
-            )
+            if expires_at is None:
+                conn.execute(
+                    "UPDATE room SET status = ? WHERE id = ?", (status.value, room_id)
+                )
+            else:
+                conn.execute(
+                    "UPDATE room SET status = ?, expires_at = ? WHERE id = ?",
+                    (status.value, _iso(expires_at), room_id),
+                )
 
         await self._run(op)
 
@@ -549,12 +557,17 @@ class Store:
         await self._run(op)
 
     async def expire(self, now: datetime) -> list[int]:
-        """把到期的 PENDING / OPEN 房间置为 EXPIRED，返回受影响的 id。"""
+        """把到期的 PENDING / OPEN / FULL 房间置为 EXPIRED，返回受影响的 id。"""
 
         def op(conn: sqlite3.Connection) -> list[int]:
             rows = conn.execute(
-                "SELECT id FROM room WHERE status IN (?, ?) AND expires_at <= ?",
-                (RoomStatus.PENDING.value, RoomStatus.OPEN.value, _iso(now)),
+                "SELECT id FROM room WHERE status IN (?, ?, ?) AND expires_at <= ?",
+                (
+                    RoomStatus.PENDING.value,
+                    RoomStatus.OPEN.value,
+                    RoomStatus.FULL.value,
+                    _iso(now),
+                ),
             ).fetchall()
             ids = [int(row["id"]) for row in rows]
             if ids:

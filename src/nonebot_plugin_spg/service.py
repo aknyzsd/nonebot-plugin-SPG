@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import hashlib
 import secrets
+import sqlite3
 from datetime import datetime, timezone, timedelta
 from collections.abc import Callable, Awaitable
 
@@ -131,7 +132,12 @@ class MatchService:
         if used >= await self.quota_limit_for(uid):
             binding_available = self.skland_verify is not None
             if binding_available and not await self.is_skland_bound(uid):
-                raise SpgError("error.quota_need_bind", limit=self.quota_limit, hours=1)
+                raise SpgError(
+                    "error.quota_need_bind",
+                    limit=self.quota_limit,
+                    bound_limit=self.bound_quota_limit,
+                    hours=1,
+                )
             raise SpgError("error.quota_exceeded", limit=self.quota_limit, hours=1)
 
     # ------------------------------------------------------------ 森空岛绑定
@@ -154,7 +160,11 @@ class MatchService:
         if taken_by is not None and taken_by != uid:
             raise SpgError("error.skland_account_taken")
 
-        await self.store.set_binding(uid, account_hash, self.clock())
+        try:
+            await self.store.set_binding(uid, account_hash, self.clock())
+        except sqlite3.IntegrityError as error:
+            # account_hash UNIQUE：并发绑定同一森空岛账号时兜底。
+            raise SpgError("error.skland_account_taken") from error
         return account.nickname
 
     async def skland_unbind(self, uid: str) -> None:
@@ -279,7 +289,10 @@ class MatchService:
 
         updated = await self._require_room(room.id)
         if updated.is_full:
-            await self.store.set_status(room.id, RoomStatus.FULL)
+            # 成团后顺延一个 TTL：满员房间也会过期，房主不会被一直锁住。
+            await self.store.set_status(
+                room.id, RoomStatus.FULL, expires_at=self.clock() + self.room_ttl
+            )
             updated.status = RoomStatus.FULL
         return updated
 

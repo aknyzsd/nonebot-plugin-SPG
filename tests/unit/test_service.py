@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone, timedelta
 
 import pytest
+from helpers import Clock
+from helpers import open_room as _open_room
 
 from nonebot_plugin_spg.model import (
     SpgError,
@@ -13,17 +14,6 @@ from nonebot_plugin_spg.model import (
 )
 from nonebot_plugin_spg.store import Store
 from nonebot_plugin_spg.service import CONSENT_VERSION, MatchService
-
-
-class Clock:
-    def __init__(self) -> None:
-        self.now = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    def advance(self, **kwargs) -> None:
-        self.now += timedelta(**kwargs)
 
 
 class Env:
@@ -56,13 +46,6 @@ def code_of(error: pytest.ExceptionInfo[SpgError]) -> str:
 async def _consent(env, *uids: str) -> None:
     for uid in uids:
         await env.service.agree(uid)
-
-
-async def _open_room(env, uid="10001", seats=2, code="123456") -> int:
-    room = await env.service.create_pending(uid, code, seats, Difficulty.RISK)
-    confirmed = await env.service.confirm(uid, room.id)
-    assert confirmed.status is RoomStatus.OPEN
-    return confirmed.id
 
 
 # ---------------------------------------------------------------- 校验
@@ -302,6 +285,23 @@ def test_expire_and_purge(env):
     assert purged == 1
     assert env.run(env.store.get_room(room_id)) is None
     assert env.run(env.store.members(room_id)) == []
+
+
+def test_full_room_expires_after_new_ttl(env):
+    """成团后顺延一个 TTL，满员房间也会过期，房主不被长期锁住。"""
+    env.run(_consent(env, "10001", "10002"))
+    room_id = env.run(_open_room(env, "10001", seats=1))
+    env.run(env.service.join("10002", room_id, "凯尔希"))
+
+    # 成团时刻起 29 分钟内不过期
+    env.clock.advance(minutes=29)
+    assert env.run(env.service.expire()) == []
+    # 超过一个 TTL 后过期，房主可以再开房
+    env.clock.advance(minutes=2)
+    assert room_id in env.run(env.service.expire())
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "reop001", 2, Difficulty.RISK))
+    assert room.status is RoomStatus.PENDING
 
 
 def test_status_lists_hosted_and_joined(env):

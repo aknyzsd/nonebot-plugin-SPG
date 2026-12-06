@@ -43,6 +43,11 @@ _ARKNIGHTS_APP_CODE = "arknights"
 _TIMEOUT = httpx.Timeout(15.0)
 
 
+def new_client() -> httpx.AsyncClient:
+    """供调用方复用的客户端（如扫码轮询期间共用连接池）。"""
+    return httpx.AsyncClient(timeout=_TIMEOUT)
+
+
 class SklandError(Exception):
     """森空岛校验失败：凭据无效、网络错误或响应不符合预期。"""
 
