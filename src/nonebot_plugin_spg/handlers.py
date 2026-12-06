@@ -1,0 +1,592 @@
+"""消息入口与动作派发。
+
+判定分两路：token 命令交给 ``commands_spec.parse_message``，整条邀请文案交给
+``invite.parse_invite``；两者都要求整条消息匹配，不做包含式猜测。
+这里只负责作用域、权限、文案与调用 ``MatchService``。
+"""
+
+from __future__ import annotations
+
+from nonebot import logger, on_message
+from nonebot.rule import Rule
+from nonebot.typing import T_State
+from nonebot.adapters import Bot, Event
+
+from .model import Room, SpgError, Difficulty, RoomStatus, ReportReason
+from .config import plugin_config
+from .invite import parse_invite
+from .privacy import CONSENT_TEXT, roster_text
+from .runtime import (
+    mask,
+    spec,
+    service,
+    take_confirm,
+    clear_confirm,
+    group_enabled,
+    remember_confirm,
+    board_cooldown_ok,
+    set_group_enabled,
+)
+from .group_guard import (
+    board_text,
+    send_private,
+    is_group_admin,
+    handle_misplaced,
+)
+from .commands_spec import ParsedCommand, parse_message
+
+CONFIRM_WORDS = {"确认", "同意", "是", "ok", "yes"}
+
+ERROR_TEXT: dict[str, str] = {
+    "error.bad_code": "房号格式不对，请检查后重发。",
+    "error.bad_seats": "空位数只能是 0-3。",
+    "error.note_too_long": "备注太长了。",
+    "error.need_consent": CONSENT_TEXT,
+    "error.code_in_use": "这个房号正在使用中，换一个或等它过期。",
+    "error.pending_exists": "你有一个待确认的房间，先回复「确认」或「取消」。",
+    "error.room_exists": "你已经有一个进行中的房间。",
+    "error.not_host": "只有房主能做这个操作。",
+    "error.not_pending": "这个房间不在待确认状态。",
+    "error.already_closed": "这个房间已经结束了。",
+    "error.join_own": "不能报名自己的房间。",
+    "error.room_not_open": "这个房间现在不能加入。",
+    "error.no_seat": "房主没有留空位。",
+    "error.already_joined": "你已经在里面了。",
+    "error.room_full": "房间刚好满了。",
+    "error.room_missing": "找不到这个房间。",
+    "error.not_member": "你不在这个房间里。",
+    "error.host_use_close": "房主请用「关闭」。",
+    "error.report_own": "不能上报自己的房间。",
+    "error.already_reported": "你已经上报过这个房间了。",
+    "error.quota_exceeded": "已达 1 小时 3 次上限，请稍后再试。",
+    "error.lianji_closed": "当前为修订期，联合模拟已关闭。",
+    "error.no_open_room": (
+        "当前没有任何可加入的空位。可以稍后再试，或自己粘贴邀请开房。"
+    ),
+}
+
+
+def _usage(action_id: str) -> str:
+    action = spec.actions[action_id]
+    root = spec.roots[0]
+    words = "/".join(action.words)
+    return f"{root} {words} {action.usage}".strip()
+
+
+def _confirm_open_text(room: Room) -> str:
+    ttl = plugin_config.spg_room_ttl_minutes
+    return (
+        "确认创建？\n"
+        f"房号 {room.code} · {room.difficulty_display} · 空位 {room.seats}\n"
+        f"创建后你的 QQ 会展示给加入这个房间的人，房间 {ttl} 分钟后自动失效。\n"
+        "回复「确认」创建，回复其他内容放弃。"
+    )
+
+
+def _invite_suffix_hint() -> str:
+    return (
+        "还差空位：把邀请文案原样粘贴，在末尾加「空位（0-3）」和可选备注，"
+        "例如：\n……【险境模拟】 2 晚上八点"
+    )
+
+
+def _invite_conflict_text(room: Room) -> str:
+    return (
+        f"这条邀请链接已经有房间在用了（#{room.id} · {room.difficulty_display}）。\n"
+        "为避免同一房间被重复分配，已将它移出匹配池。"
+        "如果是房主本人，请重新粘贴邀请并在末尾补上空位。"
+    )
+
+
+async def _evict_room(room: Room) -> None:
+    """把可能被重复分配的活跃房间移出匹配池。"""
+    try:
+        await service.close(room.host_uid, room.id, force=True)
+    except SpgError as error:
+        logger.info(f"spg: 移出房间失败 {error.code} room=#{room.id}")
+
+
+def _invite_duplicate_text(room: Room, uid: str) -> str:
+    if room.host_uid == uid and room.status is RoomStatus.PENDING:
+        return (
+            f"你刚提交过这条邀请（#{room.id} · {room.difficulty_display} · "
+            f"空位 {room.remaining}），本次重复提交已忽略。\n"
+            "直接回复「确认」即可创建。"
+        )
+    return (
+        f"这个邀请链接已经在用了：#{room.id} · {room.difficulty_display} · "
+        f"空位 {room.remaining}\n"
+        "为避免房间被重复分配，本次开房已终止。"
+        f"可以发「{spec.roots[0]} 状态」查看；要重开请先关闭该房间或等它过期。"
+    )
+
+
+async def _is_command(event: Event) -> bool:
+    return parse_message(event.get_plaintext(), spec) is not None
+
+
+def _is_invite(event: Event) -> bool:
+    return parse_invite(event.get_plaintext()) is not None
+
+
+async def _is_confirm(event: Event) -> bool:
+    # 确认只在私聊生效：群里回「确认」不能把房号带到群里。
+    if getattr(event, "group_id", None) is not None:
+        return False
+    text = event.get_plaintext().strip().lower()
+    if text not in CONFIRM_WORDS:
+        return False
+    pending = take_confirm(event.get_user_id())
+    if pending is None:
+        return False
+    remember_confirm(event.get_user_id(), pending.action, pending.room_id)
+    return True
+
+
+command = on_message(rule=Rule(_is_command), priority=5, block=True)
+confirm = on_message(rule=Rule(_is_confirm), priority=6, block=True)
+invite = on_message(rule=Rule(_is_invite), priority=4, block=True)
+
+
+@command.handle()
+async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
+    text = event.get_plaintext()
+    parsed = parse_message(text, spec)
+    if parsed is None:  # pragma: no cover - 规则已过滤
+        return
+
+    action = spec.actions[parsed.action]
+    in_group = getattr(event, "group_id", None) is not None
+    uid = event.get_user_id()
+
+    # 群内触发私聊命令：撤回 + 私聊引导，群里不显示任何匹配信息。
+    if action.scope == "dm" and in_group:
+        await handle_misplaced(bot, event, action)
+        return
+
+    if action.scope == "group" and not in_group:
+        await command.finish("这个命令只能在群里由管理员使用。")
+
+    if action.role in ("admin", "superuser") and not await is_group_admin(bot, event):
+        return
+
+    group_key = f"{event.get_session_id()}"
+    if in_group and not group_enabled(group_key):
+        return
+
+    try:
+        reply = await _dispatch(
+            parsed, uid, event, bot, in_group=in_group, group_key=group_key
+        )
+    except SpgError as error:
+        logger.info(f"spg: {error.code} uid={mask(uid)}")
+        reply = ERROR_TEXT.get(error.code, "操作失败，请稍后再试。")
+        if error.code == "error.need_consent":
+            remember_confirm(uid, "consent", 0)
+    if reply:
+        await command.send(reply)
+
+
+@confirm.handle()
+async def _handle_confirm(bot: Bot, event: Event) -> None:
+    uid = event.get_user_id()
+    pending = take_confirm(uid)
+    if pending is None:  # pragma: no cover - 规则已过滤
+        return
+
+    if pending.action == "consent":
+        await service.agree(uid)
+        await confirm.finish("已记录。请重新发送刚才的命令。")
+
+    if pending.action == "match_join":
+        try:
+            room = await service.join(uid, pending.room_id, _nickname(event))
+        except SpgError as error:
+            await confirm.finish(ERROR_TEXT.get(error.code, "操作失败，请稍后再试。"))
+        await confirm.finish(await _after_join(bot, room, uid))
+
+    room = await service.confirm(uid, pending.room_id)
+    await confirm.finish(
+        f"已创建：{room.difficulty_display} · 空位 {room.remaining} · "
+        f"房号 {room.code}\n"
+        f"房间号 #{room.id}，有人报名时会私聊你。"
+    )
+
+
+@invite.handle()
+async def _handle_invite(bot: Bot, event: Event) -> None:
+    """整条邀请文案：私聊开房；群里只在「重复分配」这类错误时出声。"""
+    parsed = parse_invite(event.get_plaintext())
+    if parsed is None:  # pragma: no cover - 规则已过滤
+        return
+
+    uid = event.get_user_id()
+    in_group = getattr(event, "group_id", None) is not None
+
+    if not plugin_config.spg_lianji_open:
+        await invite.finish(ERROR_TEXT["error.lianji_closed"])
+
+    existing = await service.store.find_active_by_code(parsed.code)
+
+    # 不带空位：分不清是房主漏填还是队友转贴（留给森空岛校验），先按现状处理。
+    if parsed.seats is None:
+        if existing is not None:
+            # 同一邀请已有活跃房间：按错误处理。待确认/可报名的房间移出池；
+            # 已满员的房间已经没有池可移，只警告，避免拆散已交换联系方式的队伍。
+            evicted = existing.status in (RoomStatus.PENDING, RoomStatus.OPEN)
+            if evicted:
+                await _evict_room(existing)
+                detail = _invite_conflict_text(existing)
+            else:
+                detail = _invite_duplicate_text(existing, uid)
+            if in_group:
+                await send_private(bot, int(uid), detail)
+                outcome = (
+                    "已将它移出匹配池。" if evicted else "该房间已满员，未做改动。"
+                )
+                await invite.finish(
+                    "⚠️ 这条邀请链接已经有房间登记过，可能存在重复或错误分配，"
+                    f"{outcome}详情已私聊。"
+                )
+            await invite.finish(detail)
+        if in_group:
+            # 没有房间可对应：群里可能只是普通组队分享，不回应。
+            return
+        await invite.finish(_invite_suffix_hint())
+
+    if existing is not None:
+        detail = _invite_duplicate_text(existing, uid)
+        if in_group:
+            await send_private(bot, int(uid), detail)
+            return
+        await invite.finish(detail)
+
+    difficulty = Difficulty.from_display(parsed.difficulty_text)
+    try:
+        room = await service.create_pending(
+            uid,
+            parsed.code,
+            parsed.seats,
+            difficulty,
+            difficulty_text=parsed.difficulty_text,
+            invite_text=parsed.invite_text,
+            note=parsed.note,
+        )
+    except SpgError as error:
+        logger.info(f"spg: {error.code} uid={mask(uid)}")
+        if error.code == "error.need_consent":
+            remember_confirm(uid, "consent", 0)
+        text = ERROR_TEXT.get(error.code, "操作失败，请稍后再试。")
+        if in_group:
+            await send_private(bot, int(uid), text)
+            return
+        await invite.finish(text)
+
+    remember_confirm(uid, "open", room.id)
+    prompt = _confirm_open_text(room)
+    if in_group:
+        await send_private(bot, int(uid), prompt)
+        return
+    await invite.finish(prompt)
+
+
+async def _dispatch(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    *,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    handler = _HANDLERS.get(parsed.action)
+    if handler is None:
+        return f"「{parsed.action}」还没实现。"
+    return await handler(parsed, uid, event, bot, in_group, group_key)
+
+
+# ------------------------------------------------------------------ 动作
+
+
+async def _join(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    if not parsed.args:
+        return f"用法：{_usage('join')}"
+    room = await _resolve_room(parsed.args[0])
+    if room is None:
+        raise SpgError("error.room_missing")
+
+    updated = await service.join(uid, room.id, _nickname(event))
+    return await _after_join(bot, updated, uid)
+
+
+async def _match(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    difficulty = None
+    if parsed.args:
+        difficulty = Difficulty.parse(parsed.args[0])
+        if difficulty is None:
+            return (
+                f"用法：{_usage('match')}（难度：入门/标准/险境/绝境/终极，或 n1–n5）"
+            )
+    candidate = await service.find_match_candidate(uid, difficulty)
+    if candidate is None:
+        raise SpgError("error.no_open_room")
+    if difficulty is not None and candidate.difficulty is not difficulty:
+        # 跨级：先问一次，不直接把人塞进别的难度。
+        remember_confirm(uid, "match_join", candidate.id)
+        return _match_offer_text(candidate, difficulty)
+    room = await service.join(uid, candidate.id, _nickname(event))
+    return await _after_join(bot, room, uid)
+
+
+def _match_offer_text(room: Room, wanted: Difficulty) -> str:
+    return (
+        f"没有找到「{wanted.label}」的空位。\n"
+        f"找到一个「{room.difficulty_display}」的房间：空位 {room.remaining}。\n"
+        "要加入吗？回复「确认」加入，回复「取消」放弃。"
+    )
+
+
+async def _after_join(bot: Bot, room: Room, uid: str) -> str:
+    """加入成功后的统一收尾：满员先发邀请原文，再发名单。"""
+    if room.is_full:
+        await _broadcast_invite(bot, room)
+    roster = await _roster_text(room)
+    await _broadcast(bot, room, roster, exclude=uid)
+    return roster
+
+
+async def _cancel(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    pending = take_confirm(uid)
+    if pending is not None:
+        clear_confirm(uid)
+        if pending.action == "open" and pending.room_id:
+            await service.close(uid, pending.room_id)
+        return "已取消。"
+    if parsed.args:
+        room = await _resolve_room(parsed.args[0])
+        if room is None:
+            raise SpgError("error.room_missing")
+        await service.leave(uid, room.id)
+        return "已退出房间。"
+    status = await service.status(uid)
+    if status.hosted:
+        room = status.hosted[0]
+        await service.close(uid, room.id)
+        return f"已关闭 #{room.id}。"
+    return "你当前没有待确认或进行中的房间。"
+
+
+async def _status(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    status = await service.status(uid)
+    lines = [f"本小时已用 {status.quota_used}/{status.quota_limit} 次"]
+    for room in status.hosted:
+        lines.append(f"我开的：#{room.id} {room.difficulty_display}")
+        lines.append(f"  空位 {room.remaining} · 房号 {room.code}")
+    for room in status.joined:
+        lines.append(
+            f"我加入的：#{room.id} {room.difficulty.label} 房主 {room.host_uid[:4]}***"
+        )
+    if len(lines) == 1:
+        lines.append("当前没有房间。")
+    return "\n".join(lines)
+
+
+async def _close(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    status = await service.status(uid)
+    if not status.hosted:
+        return "你当前没有房间。"
+    room = status.hosted[0]
+    await service.close(uid, room.id)
+    return f"已关闭 #{room.id}。"
+
+
+async def _report(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    if len(parsed.args) < 2:
+        return f"用法：{_usage('report')}（原因：房号无效 / 房主失联 / 信息不符）"
+    room = await _resolve_room(parsed.args[0])
+    if room is None:
+        raise SpgError("error.room_missing")
+    reason = ReportReason.parse(parsed.args[1])
+    if reason is None:
+        return "原因只能是：房号无效 / 房主失联 / 信息不符"
+    await service.report(uid, room.id, reason)
+    return f"已上报 #{room.id}（{reason.label}），房间已停止分发，会有人复核。"
+
+
+async def _privacy(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    return CONSENT_TEXT
+
+
+async def _forget(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    await service.store.forget_user(uid)
+    return "已删除你的报名记录与同意状态。"
+
+
+async def _help(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    lines = [
+        "卫戍协议找队友（仅私聊）",
+        "",
+        "【创建房间】把游戏邀请文案原样粘贴，末尾补空位（0-3）和可选备注：",
+        "  [码]名字邀请你加入卫戍协议:规程【险境模拟】 2 晚上八点",
+        "  粘贴后回「确认」才创建；同一条邀请已有房间时会终止。",
+        "",
+        f"【匹配队友】{_usage('match')} — 同级直接加入；没有同级会先降后升跨级找",
+        "  跨级会私聊问你是否加入；"
+        "难度：入门/标准/险境/绝境/终极，或 n1–n5；不填则不限",
+        "",
+        "【其余命令】",
+    ]
+    for action_id, action in spec.actions.items():
+        if action.scope == "group" or action_id in ("match", "help"):
+            continue
+        lines.append(f"  {_usage(action_id)} — {action.help}")
+    return "\n".join(lines)
+
+
+async def _board(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    if not board_cooldown_ok(group_key):
+        return ""
+    opens = await service.list_open(limit=50)
+    return board_text(len(opens))
+
+
+async def _switch(
+    parsed: ParsedCommand,
+    uid: str,
+    event: Event,
+    bot: Bot,
+    in_group: bool,
+    group_key: str,
+) -> str:
+    if not parsed.args or parsed.args[0].lower() not in ("on", "off"):
+        return f"用法：{_usage('switch')}"
+    enabled = parsed.args[0].lower() == "on"
+    set_group_enabled(group_key, enabled)
+    return "本群入口已开启。" if enabled else "本群入口已关闭。"
+
+
+_HANDLERS = {
+    "join": _join,
+    "match": _match,
+    "cancel": _cancel,
+    "status": _status,
+    "close": _close,
+    "report": _report,
+    "privacy": _privacy,
+    "forget": _forget,
+    "help": _help,
+    "board": _board,
+    "switch": _switch,
+}
+
+
+# ------------------------------------------------------------------ 工具
+
+
+def _nickname(event: Event) -> str:
+    sender = getattr(event, "sender", None)
+    name = getattr(sender, "card", None) or getattr(sender, "nickname", None)
+    return str(name) if name else event.get_user_id()[-4:]
+
+
+async def _resolve_room(raw: str) -> Room | None:
+    if raw.isdigit():
+        room = await service.store.get_room(int(raw))
+        if room is not None and room.status.active:
+            return room
+    return await service.store.find_active_by_code(raw)
+
+
+async def _roster_text(room: Room) -> str:
+    members = await service.roster(room.id)
+    host_name = "房主"
+    return roster_text(room, members, host_name)
+
+
+async def _broadcast_invite(bot: Bot, room: Room) -> None:
+    """成团后把游戏邀请原文单独发一遍，方便队友直接复制。"""
+    if not room.invite_text:
+        return
+    targets = {room.host_uid, *(member.uid for member in await service.roster(room.id))}
+    for target in targets:
+        await send_private(bot, int(target), room.invite_text)
+
+
+async def _broadcast(
+    bot: Bot, room: Room, text: str, *, exclude: str | None = None
+) -> None:
+    targets = {room.host_uid, *(member.uid for member in await service.roster(room.id))}
+    for uid in targets:
+        if uid == exclude:
+            continue
+        await send_private(bot, int(uid), text)

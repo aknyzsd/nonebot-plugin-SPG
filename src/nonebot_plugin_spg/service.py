@@ -1,0 +1,358 @@
+"""领域服务：开房 / 确认 / 报名 / 自动匹配 / 关闭 / 上报。
+
+这一层不依赖 NoneBot，I/O 只有 ``Store`` 与注入的时钟，因此可以直接单测。
+"""
+
+from __future__ import annotations
+
+import re
+import secrets
+from datetime import datetime, timezone, timedelta
+from collections.abc import Callable
+
+from .model import (
+    Room,
+    Member,
+    Report,
+    SpgError,
+    Difficulty,
+    RoomStatus,
+    UserStatus,
+    ReportReason,
+)
+from .store import Store
+
+CONSENT_VERSION = "2026-11-10"
+QUOTA_LIMIT = 3
+QUOTA_WINDOW = timedelta(hours=1)
+CANCEL_REFUND_WINDOW = timedelta(minutes=10)
+
+_QUOTA_KIND_OPEN = "open"
+_QUOTA_KIND_JOIN = "join"
+
+# 自动匹配的难度顺序：同级 → 先降完 → 再升。
+_TIER_ORDER: tuple[Difficulty, ...] = (
+    Difficulty.ENTRY,
+    Difficulty.STANDARD,
+    Difficulty.RISK,
+    Difficulty.DESPERATE,
+    Difficulty.ULTIMATE,
+)
+
+_HOST_PENDING_LIMIT = 1
+_HOST_ACTIVE_LIMIT = 1
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class MatchService:
+    def __init__(
+        self,
+        store: Store,
+        *,
+        code_regex: str = r"^[0-9A-Za-z]{4,32}$",
+        room_ttl: timedelta = timedelta(minutes=30),
+        pending_ttl: timedelta = timedelta(minutes=5),
+        quota_limit: int = QUOTA_LIMIT,
+        note_max_len: int = 40,
+        clock: Callable[[], datetime] = _utcnow,
+    ) -> None:
+        self.store = store
+        self.code_pattern = re.compile(code_regex)
+        self.code_regex = code_regex
+        self.room_ttl = room_ttl
+        self.pending_ttl = pending_ttl
+        self.quota_limit = quota_limit
+        self.note_max_len = note_max_len
+        self.clock = clock
+
+    # ------------------------------------------------------------ 校验
+
+    def validate_code(self, raw: str) -> str:
+        code = raw.strip()
+        if not self.code_pattern.fullmatch(code):
+            raise SpgError("error.bad_code", regex=self.code_regex)
+        return code
+
+    def validate_seats(self, raw: int) -> int:
+        if not 0 <= raw <= 3:
+            raise SpgError("error.bad_seats")
+        return raw
+
+    def validate_note(self, raw: str | None) -> str | None:
+        if raw is None:
+            return None
+        note = raw.strip()
+        if not note:
+            return None
+        if len(note) > self.note_max_len:
+            raise SpgError("error.note_too_long", max=self.note_max_len)
+        return note
+
+    # ------------------------------------------------------------ 同意
+
+    async def has_consent(self, uid: str) -> bool:
+        return await self.store.get_consent(uid) == CONSENT_VERSION
+
+    async def agree(self, uid: str) -> None:
+        await self.store.set_consent(uid, CONSENT_VERSION, self.clock())
+
+    async def require_consent(self, uid: str) -> None:
+        if not await self.has_consent(uid):
+            raise SpgError("error.need_consent")
+
+    # ------------------------------------------------------------ 配额
+
+    def quota_since(self) -> datetime:
+        return self.clock() - QUOTA_WINDOW
+
+    async def quota_used(self, uid: str) -> int:
+        return await self.store.count_quota(uid, self.quota_since())
+
+    async def ensure_quota(self, uid: str) -> None:
+        used = await self.quota_used(uid)
+        if used >= self.quota_limit:
+            raise SpgError("error.quota_exceeded", limit=self.quota_limit, hours=1)
+
+    # ------------------------------------------------------------ 开房
+
+    async def create_pending(
+        self,
+        uid: str,
+        code: str,
+        seats: int,
+        difficulty: Difficulty,
+        *,
+        difficulty_text: str | None = None,
+        invite_text: str | None = None,
+        note: str | None = None,
+        origin_group: str | None = None,
+    ) -> Room:
+        """落一条待确认记录。开房本身不占配额，确认时才占。"""
+        await self.require_consent(uid)
+        code = self.validate_code(code)
+        seats = self.validate_seats(seats)
+        note = self.validate_note(note)
+        difficulty_text = (difficulty_text or "").strip() or None
+        invite_text = (invite_text or "").strip() or None
+
+        if await self.store.find_active_by_code(code):
+            raise SpgError("error.code_in_use", code=code)
+
+        pending = await self._host_rooms(uid)
+        if any(room.status is RoomStatus.PENDING for room in pending):
+            raise SpgError("error.pending_exists")
+        if any(room.status in (RoomStatus.OPEN, RoomStatus.FULL) for room in pending):
+            raise SpgError("error.room_exists")
+
+        now = self.clock()
+        room = Room(
+            id=0,
+            code=code,
+            difficulty=difficulty,
+            seats=seats,
+            filled=0,
+            host_uid=uid,
+            status=RoomStatus.PENDING,
+            created_at=now,
+            expires_at=now + self.pending_ttl,
+            note=note,
+            origin_group=origin_group,
+            consent_version=CONSENT_VERSION,
+            difficulty_text=difficulty_text,
+            invite_text=invite_text,
+        )
+        room.id = await self.store.add_room(room)
+        return room
+
+    async def confirm(self, uid: str, room_id: int) -> Room:
+        """确认开房：占一次配额，房间转为 OPEN。"""
+        room = await self._require_room(room_id)
+        if room.host_uid != uid:
+            raise SpgError("error.not_host")
+        if room.status is not RoomStatus.PENDING:
+            raise SpgError("error.not_pending")
+
+        await self.ensure_quota(uid)
+        now = self.clock()
+        room.status = RoomStatus.OPEN
+        room.expires_at = now + self.room_ttl
+        await self.store.set_status(room.id, RoomStatus.OPEN)
+        await self.store.add_quota(uid, _QUOTA_KIND_OPEN, room.id, now)
+        return await self._require_room(room.id)
+
+    async def close(self, uid: str, room_id: int, *, force: bool = False) -> Room:
+        room = await self._require_room(room_id)
+        if not force and room.host_uid != uid:
+            raise SpgError("error.not_host")
+        if room.status not in (RoomStatus.PENDING, RoomStatus.OPEN, RoomStatus.FULL):
+            raise SpgError("error.already_closed")
+
+        now = self.clock()
+        await self.store.set_status(room.id, RoomStatus.CLOSED)
+
+        # 误开房退款：10 分钟内关闭、且还没人加入，退掉开房那一次配额。
+        if room.status is not RoomStatus.PENDING and not await self.store.members(
+            room.id
+        ):
+            if now - room.created_at <= CANCEL_REFUND_WINDOW:
+                await self.store.refund_quota(room.host_uid, _QUOTA_KIND_OPEN, room.id)
+
+        return await self._require_room(room.id)
+
+    # ------------------------------------------------------------ 报名
+
+    async def join(self, uid: str, room_id: int, display_name: str) -> Room:
+        await self.require_consent(uid)
+        room = await self._require_room(room_id)
+        if room.host_uid == uid:
+            raise SpgError("error.join_own")
+        if room.status is not RoomStatus.OPEN:
+            raise SpgError("error.room_not_open", status=room.status.value)
+        if room.seats == 0:
+            raise SpgError("error.no_seat")
+
+        members = await self.store.members(room.id)
+        if any(member.uid == uid for member in members):
+            raise SpgError("error.already_joined")
+
+        await self.ensure_quota(uid)
+        ok = await self.store.bump_filled(room.id)
+        if not ok:
+            raise SpgError("error.room_full")
+        await self.store.add_member(
+            Member(
+                room_id=room.id,
+                uid=uid,
+                display_name=display_name,
+                joined_at=self.clock(),
+            )
+        )
+        await self.store.add_quota(uid, _QUOTA_KIND_JOIN, room.id, self.clock())
+
+        updated = await self._require_room(room.id)
+        if updated.is_full:
+            await self.store.set_status(room.id, RoomStatus.FULL)
+            updated.status = RoomStatus.FULL
+        return updated
+
+    async def leave(self, uid: str, room_id: int) -> Room:
+        room = await self._require_room(room_id)
+        if room.host_uid == uid:
+            raise SpgError("error.host_use_close")
+        removed = await self.store.remove_member(room.id, uid)
+        if not removed:
+            raise SpgError("error.not_member")
+        await self.store.drop_filled(room.id)
+        if room.status is RoomStatus.FULL:
+            await self.store.set_status(room.id, RoomStatus.OPEN)
+        return await self._require_room(room.id)
+
+    # ------------------------------------------------------------ 名单
+
+    async def roster(self, room_id: int) -> list[Member]:
+        return await self.store.members(room_id)
+
+    # ------------------------------------------------------------ 上报
+
+    async def report(self, uid: str, room_id: int, reason: ReportReason) -> Room:
+        room = await self._require_room(room_id)
+        if room.host_uid == uid:
+            raise SpgError("error.report_own")
+        is_member = any(
+            member.uid == uid for member in await self.store.members(room.id)
+        )
+        if not is_member:
+            raise SpgError("error.not_member")
+        created = await self.store.add_report(
+            Report(
+                room_id=room.id,
+                reporter_uid=uid,
+                reason=reason,
+                created_at=self.clock(),
+            )
+        )
+        if not created:
+            raise SpgError("error.already_reported")
+        await self.store.set_status(room.id, RoomStatus.REPORTED)
+        return await self._require_room(room.id)
+
+    # ------------------------------------------------------------ 自动匹配
+
+    async def find_match_candidate(
+        self,
+        uid: str,
+        difficulty: Difficulty | None,
+    ) -> Room | None:
+        """按「同级 → 先降完 → 再升」找第一个可加入的房间，不占用空位。
+
+        房间的 ``seats`` 就是匹配容量；这里只挑候选，真正占位在 ``join``。
+        """
+        await self.require_consent(uid)
+        await self.ensure_quota(uid)
+        if difficulty is None:
+            return await self._first_open_room(uid, None)
+
+        index = _TIER_ORDER.index(difficulty)
+        tiers = [difficulty]
+        tiers.extend(reversed(_TIER_ORDER[:index]))
+        tiers.extend(_TIER_ORDER[index + 1 :])
+        for tier in tiers:
+            room = await self._first_open_room(uid, tier)
+            if room is not None:
+                return room
+        return None
+
+    async def _first_open_room(
+        self, uid: str, difficulty: Difficulty | None
+    ) -> Room | None:
+        rooms = await self.store.list_open(difficulty, limit=50)
+        for room in rooms:
+            if room.host_uid == uid or room.remaining <= 0:
+                continue
+            members = await self.store.members(room.id)
+            if any(member.uid == uid for member in members):
+                continue
+            return room
+        return None
+
+    # ------------------------------------------------------------ 查询
+
+    async def list_open(
+        self, difficulty: Difficulty | None = None, limit: int = 5
+    ) -> list[Room]:
+        return await self.store.list_open(difficulty, limit)
+
+    async def status(self, uid: str) -> UserStatus:
+        hosted = await self._host_rooms(uid)
+        joined = await self.store.rooms_of_member(uid)
+        return UserStatus(
+            hosted=hosted,
+            joined=joined,
+            quota_used=await self.quota_used(uid),
+            quota_limit=self.quota_limit,
+        )
+
+    # ------------------------------------------------------------ 过期
+
+    async def expire(self) -> list[int]:
+        return await self.store.expire(self.clock())
+
+    # ------------------------------------------------------------ 内部
+
+    async def _host_rooms(self, uid: str) -> list[Room]:
+        return await self.store.rooms_of_host(uid)
+
+    async def _require_room(self, room_id: int) -> Room:
+        room = await self.store.get_room(room_id)
+        if room is None:
+            raise SpgError("error.room_missing")
+        return room
+
+
+def new_short_id() -> str:
+    """给用户看的房间短号（4 位 base32，去掉易混字符）。"""
+    alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    return "".join(secrets.choice(alphabet) for _ in range(4))

@@ -1,0 +1,37 @@
+from __future__ import annotations
+
+from typing import Any
+
+from nonebot import get_driver, get_plugin_config
+from pydantic import Field, BaseModel
+
+
+class Config(BaseModel):
+    # 命令表：根词 + 每个动作的词/作用域/角色
+    spg_roots: list[str] = Field(default_factory=lambda: ["卫戍", "spg"])
+    spg_actions: dict[str, Any] = Field(default_factory=dict)
+
+    # 房号：官方邀请链接里是 14 位字母数字，这里放宽到 4-32 位
+    spg_room_code_regex: str = r"^[0-9A-Za-z]{4,32}$"
+    spg_note_max_len: int = 40
+
+    # 生命周期
+    spg_room_ttl_minutes: int = 30
+    spg_pending_ttl_minutes: int = 5
+    spg_retain_hours: int = 24
+
+    # 配额
+    spg_quota_per_hour: int = 3
+
+    # 群内行为
+    spg_recall: bool = True
+    spg_board_interval_minutes: int = 30
+
+    # 业务开关
+    spg_lianji_open: bool = True
+
+
+plugin_config: Config = get_plugin_config(Config)
+global_config = get_driver().config
+
+NICKNAME: str = next(iter(global_config.nickname), "")
