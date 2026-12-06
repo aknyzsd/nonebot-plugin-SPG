@@ -213,6 +213,45 @@ def _hg_expect_ok(payload: dict[str, object], where: str) -> dict[str, object]:
     return data
 
 
+def _skland_expect_ok(payload: dict[str, object]) -> dict[str, object]:
+    """森空岛 zonai 接口用 code/message；兼容通行证的 status/msg。"""
+    ok = payload.get("code") == 0 or payload.get("status") == 0
+    if not ok:
+        message = payload.get("message") or payload.get("msg") or "未知错误"
+        raise SklandError(f"森空岛扫码换取 cred 失败: {message}")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise SklandError("森空岛扫码换取 cred 响应缺少 data")
+    return data
+
+
+async def _fetch_cred(client: httpx.AsyncClient, grant_code: str) -> dict[str, object]:
+    """generate_cred_by_code：先试 api/v1，失败回落到 web/v1。"""
+
+    payload: dict[str, object] | None = None
+    last_error: SklandError | None = None
+    for path in (
+        "/api/v1/user/auth/generate_cred_by_code",
+        "/web/v1/user/auth/generate_cred_by_code",
+    ):
+        try:
+            response = await client.post(
+                f"https://zonai.skland.com{path}",
+                json={"code": grant_code, "kind": 1},
+            )
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as error:
+            last_error = SklandError(f"森空岛扫码换取 cred 请求失败: {error}")
+            continue
+        try:
+            return _skland_expect_ok(payload)
+        except SklandError as error:
+            # 响应格式合法但被拒绝（如 code != 0）时，换端点再试一次。
+            last_error = error
+            continue
+    raise last_error or SklandError("森空岛扫码换取 cred 失败")
+
+
 async def _hg_request(
     coro_factory: Callable[[], Awaitable[httpx.Response]], where: str
 ) -> dict[str, object]:
@@ -307,10 +346,7 @@ async def cred_by_scan_code(
         if not grant_code:
             raise SklandError("OAuth2 授权响应缺少 code")
 
-        data = await _hg_request(
-            lambda: client.post(CRED_BY_CODE_URL, json={"code": grant_code, "kind": 1}),
-            "换取 cred",
-        )
+        data = await _fetch_cred(client, grant_code)
         cred = str(data.get("cred") or "").strip()
         if not cred:
             raise SklandError("cred 响应缺少 cred 字段")
