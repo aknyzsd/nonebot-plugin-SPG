@@ -204,6 +204,45 @@ def test_verify_cred_reads_nested_binding_list():
     asyncio.run(scenario())
 
 
+def test_verify_cred_falls_back_to_api_refresh():
+    """web refresh 挂掉时回落 GET /api/v1/auth/refresh，cred 保持不变。"""
+
+    async def scenario():
+        seen_cred_headers: list[str] = []
+        refresh_attempts: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = request.url
+            if url == httpx.URL("https://zonai.skland.com/web/v1/auth/refresh"):
+                refresh_attempts.append("web")
+                return httpx.Response(500)
+            if url == httpx.URL("https://zonai.skland.com/api/v1/auth/refresh"):
+                refresh_attempts.append("api")
+                return skland_ok({"token": "tok2"})
+            if url.path == BINDING_PATH:
+                seen_cred_headers.append(request.headers.get("cred") or "")
+                return skland_ok(
+                    {
+                        "list": [
+                            {
+                                "appCode": "arknights",
+                                "uid": "68463675",
+                                "nickName": "博士",
+                            }
+                        ]
+                    }
+                )
+            raise AssertionError(f"未知请求 {url}")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            account = await verify_cred("cred-token", client=client)
+        assert account.uid == "68463675"
+        assert refresh_attempts == ["web", "api"]
+        assert seen_cred_headers == ["cred-token"]
+
+    asyncio.run(scenario())
+
+
 def test_render_qr_png():
     png = render_qr_png(qr_link("scan-1"))
     assert png is not None

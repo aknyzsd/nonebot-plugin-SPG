@@ -28,6 +28,7 @@ from collections.abc import Callable, Awaitable
 import httpx
 
 REFRESH_URL = "https://zonai.skland.com/web/v1/auth/refresh"
+API_REFRESH_URL = "https://zonai.skland.com/api/v1/auth/refresh"
 BINDING_PATH = "/api/v1/game/player/binding"
 
 # 鹰角通行证扫码登录（内容来源：hypergryph://scan_login?scanId=...）
@@ -121,24 +122,7 @@ async def verify_cred(
 
 
 async def _verify_with(cred: str, client: httpx.AsyncClient) -> SklandAccount:
-    try:
-        refresh = await client.post(REFRESH_URL, json={"cred": cred, "kind": 1})
-    except httpx.HTTPError as error:
-        raise SklandError(f"森空岛 refresh 请求失败: {error}") from error
-    try:
-        refresh_payload = refresh.json()
-    except ValueError as error:
-        raise SklandError("森空岛 refresh 响应不是 JSON") from error
-    data = _expect_ok(refresh_payload, "refresh")
-
-    new_cred = data.get("cred")
-    sign_token = data.get("token")
-    if (
-        not isinstance(new_cred, str)
-        or not isinstance(sign_token, str)
-        or not sign_token
-    ):
-        raise SklandError("森空岛 refresh 响应缺少 cred/token")
+    new_cred, sign_token = await _refresh_sign_token(cred, client)
 
     timestamp = str(int(time.time()))
     headers = build_signed_headers(
@@ -201,6 +185,56 @@ async def _verify_with(cred: str, client: httpx.AsyncClient) -> SklandAccount:
 def qr_link(scan_id: str) -> str:
     """二维码里编码的深链，鹰角/森空岛 App 扫码后跳转确认。"""
     return f"hypergryph://scan_login?scanId={scan_id}"
+
+
+async def _refresh_sign_token(cred: str, client: httpx.AsyncClient) -> tuple[str, str]:
+    """换取签名 token；兼容社区两种 refresh 实现。
+
+    - POST ``/web/v1/auth/refresh``（body 带 cred）：返回新 cred + token；
+    - GET ``/api/v1/auth/refresh``（header 带 cred）：只返回 token，cred 不变。
+    """
+
+    def _token_from(data: dict[str, object]) -> str | None:
+        token = data.get("token")
+        return token.strip() if isinstance(token, str) and token.strip() else None
+
+    try:
+        response = await client.post(REFRESH_URL, json={"cred": cred, "kind": 1})
+        payload = response.json()
+        if isinstance(payload, dict) and _token_from_data(payload) is not None:
+            data = payload.get("data")
+            assert isinstance(data, dict)
+            new_cred = data.get("cred")
+            return (
+                (
+                    new_cred.strip()
+                    if isinstance(new_cred, str) and new_cred.strip()
+                    else cred
+                ),
+                str(_token_from_data(payload)),
+            )
+    except (httpx.HTTPError, ValueError):
+        pass
+
+    # 回落：GET /api/v1/auth/refresh，cred 放请求头
+    response = await client.get(API_REFRESH_URL, headers={"cred": cred})
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise SklandError("森空岛 refresh 响应不是 JSON") from error
+    if not (isinstance(payload, dict) and _token_from_data(payload)):
+        raise SklandError("森空岛 refresh 响应缺少 token")
+    return cred, str(_token_from_data(payload))
+
+
+def _token_from_data(payload: dict[str, object]) -> str | None:
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    token = data.get("token")
+    if isinstance(token, str) and token.strip():
+        return token.strip()
+    return None
 
 
 def _hg_expect_ok(payload: dict[str, object], where: str) -> dict[str, object]:

@@ -638,12 +638,13 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot) -> None:
     except asyncio.CancelledError:
         return
     except SpgError as error:
-        logger.info(f"spg: {error.code} uid={mask(uid)}")
-        await send_private(
-            bot,
-            int(uid),
-            ERROR_TEXT.get(error.code, "森空岛登录未完成，请稍后重试。"),
-        )
+        logger.info(f"spg: {error.code} uid={mask(uid)} {dict(error.params)}")
+        text = ERROR_TEXT.get(error.code, "森空岛登录未完成，请稍后重试。")
+        if error.code == "error.skland_verify_failed":
+            reason = str(error.params.get("reason") or "")
+            if reason:
+                text += f"\n原因：{reason}"
+        await send_private(bot, int(uid), text)
     except SklandError as error:
         logger.info(f"spg: skland qr uid={mask(uid)} {error}")
         await send_private(bot, int(uid), str(error))
