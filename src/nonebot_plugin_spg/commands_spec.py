@@ -62,8 +62,8 @@ DEFAULT_ACTIONS: dict[str, ActionSpec] = {
         ("绑定", "bind"),
         "dm",
         "user",
-        "绑定森空岛（提高配额上限）",
-        "[cred]",
+        "扫码绑定森空岛（提升配额上限）",
+        "",
     ),
     "unbind": ActionSpec(
         "unbind", ("解绑", "unbind"), "dm", "user", "解除森空岛绑定", ""

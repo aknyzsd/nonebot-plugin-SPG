@@ -21,7 +21,7 @@ __plugin_meta__ = PluginMetadata(
     extra={"author": "aknyzsd <aknyzsd@outlook.com>"},
 )
 
-from .runtime import service
+from .runtime import service, cancel_all_qr
 
 _driver = get_driver()
 
@@ -34,6 +34,7 @@ async def _startup() -> None:
 
 @_driver.on_shutdown
 async def _shutdown() -> None:
+    cancel_all_qr()
     await service.store.close()
 
 

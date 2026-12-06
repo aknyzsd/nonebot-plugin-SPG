@@ -26,6 +26,7 @@ class Config(BaseModel):
 
     # 森空岛绑定（IdentityGate）
     spg_skland_open: bool = True
+    spg_qr_timeout_seconds: int = 150  # 扫码登录等待时长
 
     # 群内行为
     spg_recall: bool = True

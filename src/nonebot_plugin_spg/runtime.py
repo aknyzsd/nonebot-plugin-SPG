@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
 
@@ -108,3 +109,47 @@ def mask(value: str, keep: int = 3) -> str:
     if len(text) <= keep:
         return "*" * len(text)
     return text[:keep] + "*" * (len(text) - keep)
+
+
+# ---------------------------------------------------------------- 森空岛扫码会话
+
+
+@dataclass
+class QrSession:
+    """一次进行中的扫码登录；轮询任务在后台跑，重启即失效。"""
+
+    uid: str
+    scan_id: str
+    task: asyncio.Task[None] | None = None
+
+
+_qr_sessions: dict[str, QrSession] = {}
+
+
+def qr_session(uid: str) -> QrSession | None:
+    return _qr_sessions.get(uid)
+
+
+def register_qr(uid: str, scan_id: str) -> QrSession:
+    session = QrSession(uid=uid, scan_id=scan_id)
+    _qr_sessions[uid] = session
+    return session
+
+
+def drop_qr(uid: str) -> None:
+    _qr_sessions.pop(uid, None)
+
+
+def cancel_qr(uid: str) -> bool:
+    """取消扫码等待；返回是否真的取消了一次。"""
+    session = _qr_sessions.pop(uid, None)
+    if session is None:
+        return False
+    if session.task is not None and not session.task.done():
+        session.task.cancel()
+    return True
+
+
+def cancel_all_qr() -> None:
+    for uid in list(_qr_sessions):
+        cancel_qr(uid)

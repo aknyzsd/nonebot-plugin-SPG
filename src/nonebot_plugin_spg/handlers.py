@@ -7,20 +7,27 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from nonebot import logger, on_message
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 from nonebot.adapters import Bot, Event
+from nonebot_plugin_alconna import UniMessage
 
 from .model import Room, SpgError, Difficulty, RoomStatus, ReportReason
 from .config import plugin_config
 from .invite import parse_invite
+from .skland import SklandError, qr_link, create_scan_login, complete_scan_login
 from .privacy import CONSENT_TEXT, roster_text
 from .runtime import (
     mask,
     spec,
+    drop_qr,
     service,
-    peek_confirm,
+    cancel_qr,
+    qr_session,
+    register_qr,
     take_confirm,
     clear_confirm,
     group_enabled,
@@ -28,6 +35,7 @@ from .runtime import (
     board_cooldown_ok,
     set_group_enabled,
 )
+from .qrrender import render_qr_png
 from .group_guard import (
     board_text,
     send_private,
@@ -152,10 +160,6 @@ async def _is_confirm(event: Event) -> bool:
     pending = take_confirm(event.get_user_id())
     if pending is None:
         return False
-    if pending.action == "skland_cred":
-        # cred 等待态：任何文本都交给森空岛绑定流程，「确认」也不例外。
-        remember_confirm(event.get_user_id(), pending.action, pending.room_id)
-        return False
     remember_confirm(event.get_user_id(), pending.action, pending.room_id)
     return True
 
@@ -163,42 +167,6 @@ async def _is_confirm(event: Event) -> bool:
 command = on_message(rule=Rule(_is_command), priority=5, block=True)
 confirm = on_message(rule=Rule(_is_confirm), priority=6, block=True)
 invite = on_message(rule=Rule(_is_invite), priority=4, block=True)
-
-
-async def _is_skland_cred(event: Event) -> bool:
-    """绑定第二步：等待用户私聊粘贴森空岛 cred。"""
-    if getattr(event, "group_id", None) is not None:
-        return False
-    pending = peek_confirm(event.get_user_id())
-    if pending is None or pending.action != "skland_cred":
-        return False
-    # 用户改了主意想下别的命令时，让命令优先。
-    if parse_message(event.get_plaintext(), spec) is not None:
-        return False
-    return True
-
-
-skland_cred = on_message(rule=Rule(_is_skland_cred), priority=6, block=True)
-
-
-@skland_cred.handle()
-async def _handle_skland_cred(bot: Bot, event: Event) -> None:
-    uid = event.get_user_id()
-    if take_confirm(uid) is None:  # pragma: no cover - 规则已过滤
-        return
-    cred = event.get_plaintext().strip()
-    if cred.casefold() in ("取消", "cancel"):
-        await skland_cred.finish("已放弃绑定。")
-    try:
-        nickname = await service.skland_bind(uid, cred)
-    except SpgError as error:
-        logger.info(f"spg: {error.code} uid={mask(uid)}")
-        await skland_cred.finish(ERROR_TEXT.get(error.code, "操作失败，请稍后再试。"))
-    limit = await service.quota_limit_for(uid)
-    await skland_cred.finish(
-        f"已绑定森空岛账号「{nickname or '未知'}」。\n"
-        f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。"
-    )
 
 
 @command.handle()
@@ -436,6 +404,8 @@ async def _cancel(
         if pending.action == "open" and pending.room_id:
             await service.close(uid, pending.room_id)
         return "已取消。"
+    if cancel_qr(uid):
+        return "已取消扫码登录。"
     if parsed.args:
         room = await _resolve_room(parsed.args[0])
         if room is None:
@@ -558,7 +528,7 @@ async def _help(
         "  跨级会私聊问你是否加入；"
         "难度：入门/标准/险境/绝境/终极，或 n1–n5；不填则不限",
         "",
-        "【森空岛绑定】发送「卫戍 绑定」后，按提示私聊粘贴 cred；",
+        "【森空岛绑定】发送「卫戍 绑定」，用鹰角网络 / 森空岛 App 扫码即可；",
         "  绑定后配额上限从 3 次/小时提升到 6 次；「卫戍 解绑」可解除。",
         "",
         "【其余命令】",
@@ -611,21 +581,74 @@ async def _bind(
         raise SpgError("error.skland_unavailable")
     if await service.is_skland_bound(uid):
         raise SpgError("error.skland_bind_exists")
+    await service.require_consent(uid)
+
     if parsed.args:
-        # 短 cred 可以直接跟在命令后面；长 cred 走两步。
+        # 高级用法：短 cred 可以直接跟在命令后面；不暴露在帮助里。
         nickname = await service.skland_bind(uid, " ".join(parsed.args))
         limit = await service.quota_limit_for(uid)
         return (
             f"已绑定森空岛账号「{nickname or '未知'}」。\n"
             f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。"
         )
-    remember_confirm(uid, "skland_cred", 0)
-    return (
-        "绑定森空岛可以提升配额上限。\n"
-        "下一步：直接私聊发送你的森空岛 cred（登录 skland.com 后，"
-        "从浏览器请求头里复制，获取方式见插件 README）。\n"
-        "发送「取消」放弃绑定。"
+
+    if qr_session(uid) is not None:
+        return (
+            "扫码登录进行中，请用鹰角网络 / 森空岛 App 扫码并确认，或发送「取消」放弃。"
+        )
+
+    scan_id = await create_scan_login()
+    qr_text = (
+        "请用鹰角网络 / 森空岛 App 扫描二维码，并在 App 里确认登录。\n"
+        f"二维码约 {plugin_config.spg_qr_timeout_seconds // 60} 分钟有效，"
+        "完成后我会私聊你结果；发送「取消」放弃。"
     )
+    png = render_qr_png(qr_link(scan_id))
+    message = UniMessage()
+    if png is not None:
+        message += UniMessage.image(raw=png)
+    else:  # pragma: no cover - 未安装 qrcode 时回退为文本
+        message += f"（二维码渲染失败）登录链接：{qr_link(scan_id)}\n"
+    message += qr_text
+    await message.send(bot=bot)
+
+    session = register_qr(uid, scan_id)
+    session.task = asyncio.create_task(_qr_bind_flow(uid, scan_id, bot))
+    return ""
+
+
+async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot) -> None:
+    """后台轮询扫码状态；结果只走私聊，cred 用完即弃。"""
+    try:
+        cred = await complete_scan_login(
+            scan_id,
+            timeout=float(plugin_config.spg_qr_timeout_seconds),
+            on_scanned=lambda: send_private(
+                bot, int(uid), "已扫码，请在 App 上确认登录。"
+            ),
+        )
+        nickname = await service.skland_bind(uid, cred)
+        limit = await service.quota_limit_for(uid)
+        await send_private(
+            bot,
+            int(uid),
+            f"已绑定森空岛账号「{nickname or '未知'}」。\n"
+            f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
+        )
+    except asyncio.CancelledError:
+        return
+    except SpgError as error:
+        logger.info(f"spg: {error.code} uid={mask(uid)}")
+        await send_private(
+            bot,
+            int(uid),
+            ERROR_TEXT.get(error.code, "森空岛登录未完成，请稍后重试。"),
+        )
+    except SklandError as error:
+        logger.info(f"spg: skland qr uid={mask(uid)} {error}")
+        await send_private(bot, int(uid), str(error))
+    finally:
+        drop_qr(uid)
 
 
 async def _unbind(

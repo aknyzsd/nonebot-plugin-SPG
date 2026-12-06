@@ -289,7 +289,8 @@ B 已加入。剩余空位 1。
 
 - 目的：给「1 小时 3 次」之上再加一道门槛，提高批量小号作恶成本。
 - 实现：`IdentityGate` 落在 `MatchService.ensure_quota`——未绑定的用户超限时报 `error.quota_need_bind`（提示去绑定），已绑定的用户额度提升为 `spg_quota_bound_per_hour`（默认 6 次/小时），再超限才是 `error.quota_exceeded`。`spg_skland_open=false` 或注入不了校验器时退回普通超限文案。
-- 校验流程（`skland.py`）：`POST /web/v1/auth/refresh` 换取签名 token → 按社区 sign-header 规则（HMAC-SHA256 + MD5）签名 → `GET /api/v1/game/player/binding` 取 `appCode == "arknights"` 的 `uid` 与昵称。
+- 校验流程（`skland.py`）：`POST /web/v1/auth/refresh` 换取签名 token → 按社区 sign-header 规则（HMAC-SHA256 + MD5）签名 → `GET /api/v1/game/player/binding` 取 `appCode == "arknights"` 的角色（兼容新版 `list[].bindingList[]` 嵌套结构，优先 `defaultUid`）。
+- 扫码登录（v0.2.0 默认路径）：`卫戍 绑定` → `POST /general/v1/gen_scan/login` 拿 `scanId` → 私聊发二维码（内容为深链 `hypergryph://scan_login?scanId=...`，`qrcode[pil]` 渲染 PNG）→ 后台任务每 2 秒轮询 `GET /general/v1/scan_status` → 确认后 `token_by_scan_code` → `oauth2/v2/grant` → `generate_cred_by_code` 拿到 cred，直接走上面的校验与入库；等待期间发「取消」可中止，超时（`spg_qr_timeout_seconds`，默认 150 秒）自动结束。手贴 cred 只保留为 `卫戍 绑定 <cred>` 的高级用法，不出现在帮助里。
 - 存储：只存「绑定状态 + 账号标识哈希（SHA-256）+ 绑定时间」，表 `skland_bind`，`account_hash` 唯一——一个森空岛账号只能绑一个 QQ。**不存登录凭据，cred 与临时 token 用完即弃、不落日志。**
 - 命令：`bind`（绑定/bind）与 `unbind`（解绑/unbind），仅私聊。绑定是两步流程：先发「卫戍 绑定」，再私聊粘贴 cred（等待态期间任何非命令私聊都当作 cred）。
 - 删除：`forget_user`（删除我的数据）与 `unbind` 都会清掉绑定行。
@@ -393,7 +394,7 @@ tests/
 - `invite`：整条邀请文案解析（房号 / 四字难度 / 空位 / 备注），成团时原样转发原文。
 - B8 改名：包目录、`pyproject.toml`（name / urls / bumpversion / plugin 列表）、`uv.lock`、README 全部落到 `nonebot-plugin-spg`。
 - 测试：命令解析、邀请解析、服务状态机、自动匹配、加载冒烟。
-- v0.2.0 森空岛绑定：`skland.py`（cred 校验 + sign-header 签名）、`skland_bind` 表（迁移 v6）、`bind`/`unbind` 命令、IdentityGate 配额门槛（未绑定 3 次/小时提示绑定，已绑定 6 次/小时）、单测覆盖绑定流程 / 哈希唯一 / 额度 / MockTransport 校验。
+- v0.2.0 森空岛绑定：`skland.py`（cred 校验 + sign-header 签名 + 扫码登录三件套）、`skland_bind` 表（迁移 v6）、`bind`/`unbind` 命令、IdentityGate 配额门槛（未绑定 3 次/小时提示绑定，已绑定 6 次/小时）、扫码二维码登录（`qrrender.py`，`qrcode[pil]`）、单测覆盖绑定流程 / 哈希唯一 / 额度 / 扫码全链 / MockTransport 校验。
 
 ### 待办
 
