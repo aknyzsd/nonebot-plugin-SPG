@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING, cast
+
 import pytest
+
+if TYPE_CHECKING:
+    from nonebot.adapters import Bot
 from fake import fake_group_message_event_v11, fake_private_message_event_v11
 
 from nonebot_plugin_spg import runtime, handlers
@@ -93,14 +98,14 @@ def test_private_message_not_deduped():
 async def test_scope_skips_bot_senders(bot, bots_registry):
     event = _group_event(user_id=88888)
     bots_registry({"88888": bot})
-    assert await handlers._scope(bot, event) is False
+    assert await handlers._scope(cast("Bot", bot), event) is False
 
 
 @pytest.mark.asyncio
 async def test_scope_allows_human_senders(bot, bots_registry):
     event = _group_event(user_id=12345678)
     bots_registry({"88888": bot})
-    assert await handlers._scope(bot, event) is True
+    assert await handlers._scope(cast("Bot", bot), event) is True
 
 
 @pytest.mark.asyncio
@@ -110,8 +115,8 @@ async def test_scope_dedupes_same_group_message(bots_registry):
     bots_registry({"111": bot1, "222": bot2})
     first = _group_event(message_id=777)
     second = _group_event(message_id=777)
-    assert await handlers._scope(bot1, first) is True
-    assert await handlers._scope(bot2, second) is False
+    assert await handlers._scope(cast("Bot", bot1), first) is True
+    assert await handlers._scope(cast("Bot", bot2), second) is False
 
 
 @pytest.mark.asyncio
@@ -120,12 +125,12 @@ async def test_scope_group_whitelist(bot, bots_registry, monkeypatch):
     monkeypatch.setattr(handlers.plugin_config, "spg_groups", [87654321])
     inside = _group_event(group_id=87654321, message_id=1001)
     outside = _group_event(group_id=111, message_id=1002)
-    assert await handlers._scope(bot, inside) is True
-    assert await handlers._scope(bot, outside) is False
+    assert await handlers._scope(cast("Bot", bot), inside) is True
+    assert await handlers._scope(cast("Bot", bot), outside) is False
 
 
 @pytest.mark.asyncio
 async def test_scope_empty_whitelist_allows_all(bot, bots_registry):
     bots_registry({"88888": bot})
     event = _group_event(group_id=111, message_id=1003)
-    assert await handlers._scope(bot, event) is True
+    assert await handlers._scope(cast("Bot", bot), event) is True
