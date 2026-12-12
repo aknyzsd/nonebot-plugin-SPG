@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from collections import OrderedDict
 from datetime import datetime, timezone, timedelta
 from dataclasses import dataclass
 
@@ -85,6 +87,45 @@ def clear_confirm(uid: str) -> None:
 
 def group_enabled(group_key: str) -> bool:
     return bool(_group_state.get(group_key, {}).get("enabled", True))
+
+
+# --------------------------------------------------------------- 多 bot 去重
+
+# 同一进程挂着多个 bot 账号时，协议端可能对同一条群消息向每个连接各投递一次。
+# 用内容签名（群号+发送者+归一化正文）做抢占：先到的 bot 账号成为 owner，
+# 只有 owner 账号的事件能通过。同一账号重发相同文本不受影响（owner 仍是自己）。
+_message_signature_cache: "OrderedDict[tuple[str, str, str], str]" = OrderedDict()
+_SIGNATURE_LIMIT = 4000
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _normalize_plaintext(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text.strip())
+
+
+def claim_message(event) -> bool:
+    """群消息抢占去重：返回 True 表示允许本 bot 账号处理。
+
+    私聊不会跨账号重复投递，恒放行。
+    """
+    group_id = getattr(event, "group_id", None)
+    if group_id is None:
+        return True
+    key = (
+        str(group_id),
+        event.get_user_id(),
+        _normalize_plaintext(event.get_plaintext()),
+    )
+    bot_id = str(getattr(event, "self_id", ""))
+    owner = _message_signature_cache.get(key)
+    if owner is None:
+        _message_signature_cache[key] = bot_id
+        while len(_message_signature_cache) > _SIGNATURE_LIMIT:
+            _message_signature_cache.popitem(last=False)
+        return True
+    _message_signature_cache.move_to_end(key)
+    return owner == bot_id
 
 
 def set_group_enabled(group_key: str, enabled: bool) -> None:
