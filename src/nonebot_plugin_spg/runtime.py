@@ -104,10 +104,11 @@ def _normalize_plaintext(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text.strip())
 
 
-def claim_message(event) -> bool:
+def claim_message(event, bot_id: str) -> bool:
     """群消息抢占去重：返回 True 表示允许本 bot 账号处理。
 
-    私聊不会跨账号重复投递，恒放行。
+    私聊不会跨账号重复投递，恒放行。bot_id 从 ``bot.self_id`` 传入，
+    不读 event.self_id——OneBot v12 等适配器的事件没有该字段。
     """
     group_id = getattr(event, "group_id", None)
     if group_id is None:
@@ -117,7 +118,6 @@ def claim_message(event) -> bool:
         event.get_user_id(),
         _normalize_plaintext(event.get_plaintext()),
     )
-    bot_id = str(getattr(event, "self_id", ""))
     owner = _message_signature_cache.get(key)
     if owner is None:
         _message_signature_cache[key] = bot_id

@@ -203,7 +203,7 @@ async def _scope(bot: Bot, event: Event) -> bool:
     if uid in bots:
         # 自己的消息回声或其他 bot 账号：一律不响应。
         return False
-    if not claim_message(event):
+    if not claim_message(event, str(bot.self_id)):
         return False
     group_id = getattr(event, "group_id", None)
     if group_id is not None and plugin_config.spg_groups:
