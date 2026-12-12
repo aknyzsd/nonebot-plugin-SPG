@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import pytest
-
-from nonebot_plugin_spg import handlers, runtime
 from fake import fake_group_message_event_v11, fake_private_message_event_v11
+
+from nonebot_plugin_spg import runtime, handlers
 
 
 class FakeBot:
