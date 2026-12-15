@@ -19,7 +19,7 @@ _明日方舟「卫戍协议」找队友插件，私聊匹配、私聊换联系�
 
 - [] 森空岛绑定逻辑优化
 
-- [] alconna全平台适配（vibecoding没注意提示词拉了XD）
+- [x] alconna全平台适配：收发层已切换到 UniMessage / Target / message_recall（解析层仍为自研 spec，OneBot 优先）
 
 - [] 跨bot同步房间匹配（涉及隐私问题还要用中心服务器，鸽v2吧）
 

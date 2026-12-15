@@ -49,6 +49,7 @@ from .qrrender import render_qr_png
 from .group_guard import (
     board_text,
     send_private,
+    session_scope,
     is_group_admin,
     handle_misplaced,
 )
@@ -175,9 +176,9 @@ def _is_invite(event: Event) -> bool:
     return parse_invite(event.get_plaintext()) is not None
 
 
-async def _is_confirm(event: Event) -> bool:
+async def _is_confirm(bot: Bot, event: Event) -> bool:
     # 确认只在私聊生效：群里回「确认」不能把房号带到群里。
-    if getattr(event, "group_id", None) is not None:
+    if session_scope(event, bot)[0]:
         return False
     text = event.get_plaintext().strip().lower()
     if text not in CONFIRM_WORDS:
@@ -202,7 +203,8 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
         return
 
     action = spec.actions[parsed.action]
-    in_group = getattr(event, "group_id", None) is not None
+    # 跨平台作用域判定：alconna get_target，未知适配器回退 group_id 探测。
+    in_group, group_key = session_scope(event, bot)
     uid = event.get_user_id()
 
     # 群内触发私聊命令：撤回 + 私聊引导，群里不显示任何匹配信息。
@@ -216,9 +218,8 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
     if action.role in ("admin", "superuser") and not await is_group_admin(bot, event):
         return
 
-    # 群内状态（开关/公告冷却）按群号记；私聊用不到这两个状态，给空串即可。
-    group_key = str(getattr(event, "group_id", "") or "")
-    if in_group and not group_key:  # pragma: no cover - 群消息一定带 group_id
+    # 群内状态（开关/公告冷却）按会话键记；私聊用不到这两个状态，给空串即可。
+    if in_group and not group_key:  # pragma: no cover - 群消息一定有会话键
         group_key = event.get_session_id()
     if in_group and not group_enabled(group_key):
         return
@@ -274,7 +275,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         return
 
     uid = event.get_user_id()
-    in_group = getattr(event, "group_id", None) is not None
+    in_group = session_scope(event, bot)[0]
 
     if not plugin_config.spg_lianji_open:
         await invite.finish(ERROR_TEXT["error.lianji_closed"])
@@ -293,7 +294,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
             else:
                 detail = _invite_duplicate_text(existing, uid)
             if in_group:
-                await send_private(bot, int(uid), detail)
+                await send_private(bot, uid, detail)
                 outcome = (
                     "已将它移出匹配池。" if evicted else "该房间已满员，未做改动。"
                 )
@@ -310,7 +311,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
     if existing is not None:
         detail = _invite_duplicate_text(existing, uid)
         if in_group:
-            await send_private(bot, int(uid), detail)
+            await send_private(bot, uid, detail)
             return
         await invite.finish(detail)
 
@@ -331,14 +332,14 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
             remember_confirm(uid, "consent", 0)
         text = _error_text(error)
         if in_group:
-            await send_private(bot, int(uid), text)
+            await send_private(bot, uid, text)
             return
         await invite.finish(text)
 
     remember_confirm(uid, "open", room.id)
     prompt = _confirm_open_text(room)
     if in_group:
-        await send_private(bot, int(uid), prompt)
+        await send_private(bot, uid, prompt)
         return
     await invite.finish(prompt)
 
@@ -657,7 +658,7 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") 
         async with new_client() as client:
 
             async def _notify_scanned() -> None:
-                await send_private(bot, int(uid), "已扫码，请在 App 上确认登录。")
+                await send_private(bot, uid, "已扫码，请在 App 上确认登录。")
 
             cred = await complete_scan_login(
                 scan_id,
@@ -669,7 +670,7 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") 
         limit = await service.quota_limit_for(uid)
         await send_private(
             bot,
-            int(uid),
+            uid,
             f"已绑定森空岛账号「{nickname or '未知'}」。\n"
             f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
         )
@@ -682,10 +683,10 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") 
             reason = str(error.params.get("reason") or "")
             if reason:
                 text += f"\n原因：{reason}"
-        await send_private(bot, int(uid), text)
+        await send_private(bot, uid, text)
     except SklandError as error:
         logger.info(f"spg: skland qr uid={mask(uid)} {error}")
-        await send_private(bot, int(uid), str(error))
+        await send_private(bot, uid, str(error))
     finally:
         drop_qr(uid, session)
 
@@ -748,7 +749,7 @@ async def _broadcast_invite(bot: Bot, room: Room) -> None:
         return
     targets = {room.host_uid, *(member.uid for member in await service.roster(room.id))}
     for target in targets:
-        await send_private(bot, int(target), room.invite_text)
+        await send_private(bot, target, room.invite_text)
 
 
 async def _broadcast(
@@ -758,4 +759,4 @@ async def _broadcast(
     for uid in targets:
         if uid == exclude:
             continue
-        await send_private(bot, int(uid), text)
+        await send_private(bot, uid, text)

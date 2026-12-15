@@ -8,6 +8,12 @@ from __future__ import annotations
 
 from nonebot import logger
 from nonebot.adapters import Bot, Event
+from nonebot_plugin_alconna import (
+    Target,
+    UniMessage,
+    get_target,
+    message_recall,
+)
 
 from .config import plugin_config
 from .runtime import mask, spec
@@ -15,30 +21,52 @@ from .commands_spec import ActionSpec
 
 
 async def recall_message(bot: Bot, event: Event) -> bool:
-    """尽力撤回触发消息；失败就放弃，绝不打扰用户。"""
-    message_id = getattr(event, "message_id", None)
-    if message_id is None:
-        return False
+    """尽力撤回触发消息；不支持的平台或失败就放弃，绝不打扰用户。"""
     try:
-        await bot.delete_msg(message_id=message_id)
+        await message_recall(event=event, bot=bot)
         return True
     except Exception as error:
-        logger.debug(f"spg: 撤回失败 {mask(str(message_id))}: {error!r}")
+        logger.debug(f"spg: 撤回失败 {mask(get_message_id_safe(event))}: {error!r}")
         return False
 
 
-async def send_private(bot: Bot, user_id: int, text: str) -> bool:
+def get_message_id_safe(event: Event) -> str | None:
     try:
-        await bot.call_api("send_private_msg", user_id=user_id, message=text)
+        message_id = getattr(event, "message_id", None)
+        return str(message_id) if message_id is not None else None
+    except Exception:  # pragma: no cover - 防御式
+        return None
+
+
+async def send_private(bot: Bot, user_id: str | int, text: str) -> bool:
+    """跨平台私聊发送：用户 id 保持字符串，不做 OneBot 式 int 化。"""
+    try:
+        await UniMessage(text).send(Target.user(str(user_id)), bot=bot)
         return True
     except Exception as error:
         logger.debug(f"spg: 私聊失败 {mask(str(user_id))}: {error!r}")
         return False
 
 
+def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
+    """返回 ``(是否群聊, 群会话键)``。
+
+    用 alconna 的 ``get_target`` 做跨平台判定；未知适配器回退到
+    ``group_id`` 属性探测（OneBot 系依旧可用）。私聊的会话键为空串。
+    """
+    try:
+        target = get_target(event, bot)
+    except Exception:
+        target = None
+    if target is not None:
+        return (not target.private, "" if target.private else target.id)
+    gid = getattr(event, "group_id", None)
+    return (gid is not None, str(gid) if gid is not None else "")
+
+
 async def handle_misplaced(bot: Bot, event: Event, action: ActionSpec) -> None:
     """私聊命令在群里被触发：撤回 + 私聊引导，群里不留可用信息。"""
-    user_id = int(event.get_user_id())
+    user_id = event.get_user_id()
     recalled = False
     if plugin_config.spg_recall:
         recalled = await recall_message(bot, event)
@@ -81,8 +109,10 @@ def board_text(open_count: int) -> str:
 
 __all__ = [
     "board_text",
+    "get_message_id_safe",
     "handle_misplaced",
     "is_group_admin",
     "recall_message",
     "send_private",
+    "session_scope",
 ]
