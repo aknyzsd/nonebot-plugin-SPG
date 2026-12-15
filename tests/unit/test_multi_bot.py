@@ -122,15 +122,20 @@ def test_owner_reentry_refreshes_expiry(monkeypatch):
 
 
 def test_rejected_attempt_does_not_refresh_lru_position():
-    """被拒绝的尝试不刷新 LRU 位置：最旧的条目仍是最旧的。"""
-    old = _group_event(user_id=100, message_id=90)
-    assert runtime.claim_message(old, "1") is True
+    """被拒绝的尝试不刷新 LRU 位置：最旧的条目仍是最旧的。
+
+    需要至少两个不同签名才有顺序可言：换 user_id 产生第二个签名。
+    """
+    first = _group_event(user_id=100, message_id=90)
+    assert runtime.claim_message(first, "1") is True
+    second = _group_event(user_id=200, message_id=91)
+    assert runtime.claim_message(second, "1") is True
     rejected = _group_event(user_id=100, message_id=90)
     assert runtime.claim_message(rejected, "2") is False
     key = (
-        str(old.group_id),
-        old.get_user_id(),
-        runtime._normalize_plaintext(old.get_plaintext()),
+        str(first.group_id),
+        first.get_user_id(),
+        runtime._normalize_plaintext(first.get_plaintext()),
     )
     assert next(iter(runtime._message_signature_cache)) == key
 
