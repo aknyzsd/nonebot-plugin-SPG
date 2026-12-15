@@ -96,7 +96,7 @@ addopts = [
   "-s",                    # 显示打印信息
   "-v",                    # 详细输出
 ]
-pythonpath = ["src"]
+pythonpath = ["src", "tests"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "session"

@@ -45,6 +45,31 @@ jobs:
       - name: Static typing check
         run: uvx basedpyright
 
+  build:
+    # 声明 release 环境以产生 deployment，满足 ruleset 的
+    # required_deployments 门禁；产物供 PR 试装验证。
+    name: Build
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: 3.12
+          version: "latest"
+
+      - name: Build
+        run: uv build
+
+      - name: Upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
   test:
     name: Coverage
     # runs-on: ${{ matrix.os }}

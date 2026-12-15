@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import re
+import time
 import asyncio
 from datetime import datetime, timezone, timedelta
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from nonebot_plugin_localstore import get_plugin_data_file
@@ -85,6 +88,73 @@ def clear_confirm(uid: str) -> None:
 
 def group_enabled(group_key: str) -> bool:
     return bool(_group_state.get(group_key, {}).get("enabled", True))
+
+
+# --------------------------------------------------------------- 多 bot 去重
+
+
+# 同一进程挂着多个 bot 账号时，协议端可能对同一条群消息向每个连接各投递一次。
+# 用内容签名（群号+发送者+归一化正文）做抢占：先到的 bot 账号成为 owner，
+# 只有 owner 账号的事件能通过。同一账号重发相同文本不受影响（owner 仍是自己）。
+# owner 归属有时效：owner 账号掉线后，窗口一过其他账号即可接手；
+# 同一条消息的重复投递都在秒级到达，60s 窗口足够宽。
+@dataclass
+class _ClaimOwner:
+    bot_id: str
+    claimed_at: float
+
+
+_message_signature_cache: "OrderedDict[tuple[str, str, str], _ClaimOwner]" = (
+    OrderedDict()
+)
+_SIGNATURE_LIMIT = 4000
+_CLAIM_TTL_SECONDS = 60
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+def _claim_now() -> float:
+    return time.monotonic()
+
+
+def _normalize_plaintext(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", text.strip())
+
+
+def claim_message(event, bot_id: str) -> bool:
+    """群消息抢占去重：返回 True 表示允许本 bot 账号处理。
+
+    私聊不会跨账号重复投递，恒放行。bot_id 从 ``bot.self_id`` 传入，
+    不读 event.self_id——OneBot v12 等适配器的事件没有该字段。
+    被拒绝的尝试不刷新签名的 LRU 位置，避免高频被拒消息挤掉有效条目。
+    """
+    group_id = getattr(event, "group_id", None)
+    if group_id is None:
+        return True
+    key = (
+        str(group_id),
+        event.get_user_id(),
+        _normalize_plaintext(event.get_plaintext()),
+    )
+    now = _claim_now()
+    claim = _message_signature_cache.get(key)
+    if claim is None:
+        _message_signature_cache[key] = _ClaimOwner(bot_id, now)
+        while len(_message_signature_cache) > _SIGNATURE_LIMIT:
+            _message_signature_cache.popitem(last=False)
+        return True
+    if claim.bot_id == bot_id:
+        # owner 重入（同一条事件过多个响应器 / 同账号重发）：续期。
+        claim.claimed_at = now
+        _message_signature_cache.move_to_end(key)
+        return True
+    if now - claim.claimed_at > _CLAIM_TTL_SECONDS:
+        # 窗口已过（owner 掉线或超时），允许其他账号接手。
+        claim.bot_id = bot_id
+        claim.claimed_at = now
+        _message_signature_cache.move_to_end(key)
+        return True
+    return False
 
 
 def set_group_enabled(group_key: str, enabled: bool) -> None:

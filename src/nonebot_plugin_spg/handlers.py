@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .runtime import QrSession
 
+import nonebot
 from nonebot import logger, on_message
 from nonebot.rule import Rule
 from nonebot.typing import T_State
@@ -39,6 +40,7 @@ from .runtime import (
     qr_session,
     register_qr,
     take_confirm,
+    claim_message,
     clear_confirm,
     group_enabled,
     remember_confirm,
@@ -189,9 +191,29 @@ async def _is_confirm(event: Event) -> bool:
     return True
 
 
-command = on_message(rule=Rule(_is_command), priority=5, block=True)
-confirm = on_message(rule=Rule(_is_confirm), priority=6, block=True)
-invite = on_message(rule=Rule(_is_invite), priority=4, block=True)
+async def _scope(bot: Bot, event: Event) -> bool:
+    """多 bot 环境下的作用域过滤，三个响应器共用。
+
+    - 忽略自己或其他 bot 账号发出的消息，避免 bot 之间互相触发形成回声；
+    - 同一进程多账号收到同一条群消息时，只处理第一次；
+    - 配置了 spg_groups 时，只响应指定群（跨实例按群分工）。
+    """
+    uid = event.get_user_id()
+    bots = nonebot.get_bots()
+    if uid in bots:
+        # 自己的消息回声或其他 bot 账号：一律不响应。
+        return False
+    if not claim_message(event, str(bot.self_id)):
+        return False
+    group_id = getattr(event, "group_id", None)
+    if group_id is not None and plugin_config.spg_groups:
+        return int(group_id) in plugin_config.spg_groups
+    return True
+
+
+command = on_message(rule=Rule(_scope, _is_command), priority=5, block=True)
+confirm = on_message(rule=Rule(_scope, _is_confirm), priority=6, block=True)
+invite = on_message(rule=Rule(_scope, _is_invite), priority=4, block=True)
 
 
 @command.handle()
