@@ -22,11 +22,12 @@ from .commands_spec import ActionSpec
 
 async def recall_message(bot: Bot, event: Event) -> bool:
     """尽力撤回触发消息；不支持的平台或失败就放弃，绝不打扰用户。"""
+    message_id = get_message_id_safe(event)
     try:
         await message_recall(event=event, bot=bot)
         return True
     except Exception as error:
-        logger.debug(f"spg: 撤回失败 {mask(get_message_id_safe(event))}: {error!r}")
+        logger.debug(f"spg: 撤回失败 {mask(message_id or '')}: {error!r}")
         return False
 
 
