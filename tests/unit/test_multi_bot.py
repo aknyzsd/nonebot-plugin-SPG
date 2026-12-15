@@ -94,6 +94,47 @@ def test_private_message_not_deduped():
     assert runtime.claim_message(event, "1") is True
 
 
+def test_claim_expires_and_other_bot_takes_over(monkeypatch):
+    """owner 超时未续期后，其他账号可接手。"""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(runtime, "_claim_now", lambda: clock["now"])
+    event = _group_event(user_id=100, message_id=80)
+    assert runtime.claim_message(event, "1") is True
+    # TTL 窗口内其他账号仍被拒绝
+    clock["now"] += 30
+    assert runtime.claim_message(event, "2") is False
+    # owner 掉线（不再续期），窗口过后其他账号接手
+    clock["now"] += 61
+    assert runtime.claim_message(event, "2") is True
+    assert runtime.claim_message(event, "1") is False
+
+
+def test_owner_reentry_refreshes_expiry(monkeypatch):
+    """owner 持续活跃时不会过期。"""
+    clock = {"now": 2000.0}
+    monkeypatch.setattr(runtime, "_claim_now", lambda: clock["now"])
+    event = _group_event(user_id=100, message_id=81)
+    assert runtime.claim_message(event, "1") is True
+    for _ in range(10):
+        clock["now"] += 30
+        assert runtime.claim_message(event, "1") is True
+        assert runtime.claim_message(event, "2") is False
+
+
+def test_rejected_attempt_does_not_refresh_lru_position():
+    """被拒绝的尝试不刷新 LRU 位置：最旧的条目仍是最旧的。"""
+    old = _group_event(user_id=100, message_id=90)
+    assert runtime.claim_message(old, "1") is True
+    rejected = _group_event(user_id=100, message_id=90)
+    assert runtime.claim_message(rejected, "2") is False
+    key = (
+        str(old.group_id),
+        old.get_user_id(),
+        runtime._normalize_plaintext(old.get_plaintext()),
+    )
+    assert list(runtime._message_signature_cache)[0] == key
+
+
 @pytest.mark.asyncio
 async def test_scope_skips_bot_senders(bot, bots_registry):
     event = _group_event(user_id=88888)
