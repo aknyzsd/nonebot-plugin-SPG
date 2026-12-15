@@ -31,6 +31,9 @@ class Config(BaseModel):
     # 群内行为
     spg_recall: bool = True
     spg_board_interval_minutes: int = 30
+    # 多 bot 环境：本实例只在这些群里响应；留空表示所有群都响应。
+    # 同群多 bot 时按群分配给各实例，避免重复响应。
+    spg_groups: list[int] = Field(default_factory=list)
 
     # 业务开关
     spg_lianji_open: bool = True
