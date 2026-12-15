@@ -132,7 +132,7 @@ def test_rejected_attempt_does_not_refresh_lru_position():
         old.get_user_id(),
         runtime._normalize_plaintext(old.get_plaintext()),
     )
-    assert list(runtime._message_signature_cache)[0] == key
+    assert next(iter(runtime._message_signature_cache)) == key
 
 
 @pytest.mark.asyncio
