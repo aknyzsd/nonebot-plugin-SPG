@@ -53,6 +53,7 @@ from .group_guard import (
     send_private,
     session_scope,
     is_group_admin,
+    event_parent_id,
     handle_misplaced,
 )
 from .commands_spec import ParsedCommand, parse_message
@@ -316,7 +317,9 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
             else:
                 detail = _invite_duplicate_text(existing, uid)
             if in_group:
-                await send_private(bot, uid, detail)
+                await send_private(
+                    bot, uid, detail, parent_id=event_parent_id(event, bot)
+                )
                 outcome = (
                     "已将它移出匹配池。" if evicted else "该房间已满员，未做改动。"
                 )
@@ -333,7 +336,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
     if existing is not None:
         detail = _invite_duplicate_text(existing, uid)
         if in_group:
-            await send_private(bot, uid, detail)
+            await send_private(bot, uid, detail, parent_id=event_parent_id(event, bot))
             return
         await invite.finish(detail)
 
@@ -354,14 +357,14 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
             remember_confirm(uid, "consent", 0)
         text = _error_text(error)
         if in_group:
-            await send_private(bot, uid, text)
+            await send_private(bot, uid, text, parent_id=event_parent_id(event, bot))
             return
         await invite.finish(text)
 
     remember_confirm(uid, "open", room.id)
     prompt = _confirm_open_text(room)
     if in_group:
-        await send_private(bot, uid, prompt)
+        await send_private(bot, uid, prompt, parent_id=event_parent_id(event, bot))
         return
     await invite.finish(prompt)
 

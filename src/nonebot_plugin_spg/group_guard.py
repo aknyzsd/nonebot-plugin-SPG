@@ -39,14 +39,32 @@ def get_message_id_safe(event: Event) -> str | None:
         return None
 
 
-async def send_private(bot: Bot, user_id: str | int, text: str) -> bool:
-    """跨平台私聊发送：用户 id 保持字符串，不做 OneBot 式 int 化。"""
+async def send_private(
+    bot: Bot, user_id: str | int, text: str, *, parent_id: str | None = None
+) -> bool:
+    """跨平台私聊发送：用户 id 保持字符串，不做 OneBot 式 int 化。
+
+    ``parent_id``：目标用户来自群/频道上下文时传入其父会话 id，
+    OneBot 系会据此走临时会话路由（对方不是好友也能送达）。
+    """
+    target = Target.user(str(user_id))
+    if parent_id:
+        target.parent_id = str(parent_id)
     try:
-        await UniMessage(text).send(Target.user(str(user_id)), bot=bot)
+        await UniMessage(text).send(target, bot=bot)
         return True
     except Exception as error:
         logger.debug(f"spg: 私聊失败 {mask(str(user_id))}: {error!r}")
         return False
+
+
+def event_parent_id(event: Event, bot: Bot | None = None) -> str | None:
+    """群聊事件返回父会话 id（临时会话路由用），私聊/未知返回 ``None``。"""
+    try:
+        target = get_target(event, bot)
+    except Exception:
+        return None
+    return None if target.private else target.id
 
 
 def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
@@ -76,7 +94,7 @@ async def handle_misplaced(bot: Bot, event: Event, action: ActionSpec) -> None:
         "找卫戍协议队友请私聊我，群里不显示房号和联系方式。\n"
         f"私聊发送「{spec.roots[0]} 帮助」查看用法。"
     )
-    sent = await send_private(bot, user_id, hint)
+    sent = await send_private(bot, user_id, hint, parent_id=event_parent_id(event, bot))
     if not recalled and not sent:
         # 两件事都没成，才在群里留一句自删提示，且不含任何房号。
         logger.debug("spg: 撤回与私聊均失败，放弃群内提示")
@@ -110,6 +128,7 @@ def board_text(open_count: int) -> str:
 
 __all__ = [
     "board_text",
+    "event_parent_id",
     "get_message_id_safe",
     "handle_misplaced",
     "is_group_admin",
