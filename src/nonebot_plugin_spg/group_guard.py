@@ -11,6 +11,7 @@ from nonebot.adapters import Bot, Event
 from nonebot_plugin_alconna import (
     Target,
     UniMessage,
+    SupportAdapter,
     get_target,
     message_recall,
 )
@@ -59,12 +60,20 @@ async def send_private(
 
 
 def event_parent_id(event: Event, bot: Bot | None = None) -> str | None:
-    """群聊事件返回父会话 id（临时会话路由用），私聊/未知返回 ``None``。"""
+    """群聊事件返回私聊发送所需的父会话 id，私聊/未知返回 ``None``。
+
+    OneBot 临时会话用群号（``Target.id``）；DoDo 私聊接口需要
+    island_source_id（alconna 放在 ``Target.parent_id``）。
+    """
     try:
         target = get_target(event, bot)
     except Exception:
         return None
-    return None if target.private else target.id
+    if target.private:
+        return None
+    if target.adapter == SupportAdapter.dodo:
+        return target.parent_id or None
+    return target.id
 
 
 def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
