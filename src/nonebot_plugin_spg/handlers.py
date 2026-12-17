@@ -207,9 +207,9 @@ async def _scope(bot: Bot, event: Event) -> bool:
         return False
     if not claim_message(event, str(bot.self_id)):
         return False
-    group_id = getattr(event, "group_id", None)
-    if group_id is not None and plugin_config.spg_groups:
-        return int(group_id) in plugin_config.spg_groups
+    in_group, group_key = session_scope(event, bot)
+    if in_group and plugin_config.spg_groups:
+        return group_key in {str(group_id) for group_id in plugin_config.spg_groups}
     return True
 
 
@@ -228,11 +228,15 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
     action = spec.actions[parsed.action]
     # 跨平台作用域判定：alconna get_target，未知适配器回退 group_id 探测。
     in_group, group_key = session_scope(event, bot)
+    if in_group and not group_key:  # pragma: no cover - 群消息一定有会话键
+        group_key = event.get_session_id()
     uid = event.get_user_id()
 
     # 群内触发私聊命令：撤回 + 私聊引导，群里不显示任何匹配信息。
+    # 已关闭入口的群连撤回/引导也不做。
     if action.scope == "dm" and in_group:
-        await handle_misplaced(bot, event, action)
+        if group_enabled(group_key):
+            await handle_misplaced(bot, event, action)
         return
 
     if action.scope == "group" and not in_group:
@@ -242,8 +246,6 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
         return
 
     # 群内状态（开关/公告冷却）按会话键记；私聊用不到这两个状态，给空串即可。
-    if in_group and not group_key:  # pragma: no cover - 群消息一定有会话键
-        group_key = event.get_session_id()
     if in_group and not group_enabled(group_key):
         return
 
@@ -364,7 +366,20 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
     remember_confirm(uid, "open", room.id)
     prompt = _confirm_open_text(room)
     if in_group:
-        await send_private(bot, uid, prompt, parent_id=event_parent_id(event, bot))
+        sent = await send_private(
+            bot, uid, prompt, parent_id=event_parent_id(event, bot)
+        )
+        if not sent:
+            # 私聊提示没发出去：群里不能确认（隐私限制），也不能留下挡住房主
+            # 与房号的待确认房。清理待确认状态并关闭它，让用户重新私聊发起。
+            clear_confirm(uid)
+            try:
+                await service.close(uid, room.id)
+            except SpgError as error:
+                logger.info(f"spg: {error.code} uid={mask(uid)}")
+            await invite.finish(
+                "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
+            )
         return
     await invite.finish(prompt)
 

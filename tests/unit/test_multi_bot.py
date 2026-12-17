@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
 
 if TYPE_CHECKING:
-    from nonebot.adapters import Bot
+    from nonebot.adapters import Bot, Event
 from fake import fake_group_message_event_v11, fake_private_message_event_v11
 
 from nonebot_plugin_spg import runtime, handlers
@@ -179,4 +180,45 @@ async def test_scope_group_whitelist(bot, bots_registry, monkeypatch):
 async def test_scope_empty_whitelist_allows_all(bot, bots_registry):
     bots_registry({"88888": bot})
     event = _group_event(group_id=111, message_id=1003)
+    assert await handlers._scope(cast("Bot", bot), event) is True
+
+
+@pytest.mark.asyncio
+async def test_scope_whitelist_uses_session_scope_without_group_id(
+    bot, bots_registry, monkeypatch
+):
+    """非 OneBot 群事件没有 group_id 时，白名单也按 session_scope 拦下。"""
+    bots_registry({"88888": bot})
+    monkeypatch.setattr(handlers.plugin_config, "spg_groups", [87654321])
+    event = cast(
+        "Event",
+        SimpleNamespace(
+            get_user_id=lambda: "12345678",
+            get_plaintext=lambda: "卫戍 帮助",
+        ),
+    )
+
+    monkeypatch.setattr(
+        handlers, "session_scope", lambda ev, b=None: (True, "channel-1")
+    )
+    assert await handlers._scope(cast("Bot", bot), event) is False
+
+    monkeypatch.setattr(
+        handlers, "session_scope", lambda ev, b=None: (True, "87654321")
+    )
+    assert await handlers._scope(cast("Bot", bot), event) is True
+
+
+@pytest.mark.asyncio
+async def test_scope_whitelist_keeps_private_events(bot, bots_registry, monkeypatch):
+    bots_registry({"88888": bot})
+    monkeypatch.setattr(handlers.plugin_config, "spg_groups", [87654321])
+    event = cast(
+        "Event",
+        SimpleNamespace(
+            get_user_id=lambda: "12345678",
+            get_plaintext=lambda: "卫戍 帮助",
+        ),
+    )
+    monkeypatch.setattr(handlers, "session_scope", lambda ev, b=None: (False, ""))
     assert await handlers._scope(cast("Bot", bot), event) is True

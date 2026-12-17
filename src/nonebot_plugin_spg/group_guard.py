@@ -116,16 +116,27 @@ async def handle_misplaced(bot: Bot, event: Event, action: ActionSpec) -> None:
 
 
 async def is_group_admin(bot: Bot, event: Event) -> bool:
-    user_id = int(event.get_user_id())
-    superusers = getattr(bot.config, "superusers", set())
-    if str(user_id) in superusers or user_id in superusers:
+    """仅 OneBot V11 群事件可判定管理员。
+
+    全局 superusers 是 OneBot QQ 号名单，不能套到其他适配器的同名 id 上；
+    ``get_group_member_info`` 也是 OneBot V11 接口。
+    """
+    try:
+        is_onebot11 = get_target(event, bot).adapter == SupportAdapter.onebot11
+    except Exception:
+        return False
+    if not is_onebot11:
+        return False
+    user_id = str(event.get_user_id())
+    superusers = {str(user) for user in getattr(bot.config, "superusers", set())}
+    if user_id in superusers:
         return True
     group_id = getattr(event, "group_id", None)
     if group_id is None:
         return False
     try:
         info = await bot.call_api(
-            "get_group_member_info", group_id=int(group_id), user_id=user_id
+            "get_group_member_info", group_id=int(group_id), user_id=int(user_id)
         )
     except Exception:
         return False

@@ -71,3 +71,23 @@ def test_ntchat_group_event_uses_room_id(monkeypatch):
     )
     event = cast("Event", SimpleNamespace(room_wxid="room-wxid"))
     assert group_guard.session_scope(event, None) == (True, "room-wxid")
+
+
+async def test_superuser_only_trusted_on_onebot11(monkeypatch):
+    """其他适配器上碰巧相同数字 id 的用户不能借用 OneBot 超管身份。"""
+    calls: list[object] = []
+
+    async def fake_call_api(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {"role": "admin"}
+
+    config = SimpleNamespace(superusers={"12345"})
+    bot = cast("Bot", SimpleNamespace(config=config, call_api=fake_call_api))
+    event = cast("Event", SimpleNamespace(get_user_id=lambda: "12345", group_id=None))
+
+    _target(monkeypatch, Target("12345", adapter=SupportAdapter.dodo))
+    assert await group_guard.is_group_admin(bot, event) is False
+
+    _target(monkeypatch, Target("12345", adapter=SupportAdapter.onebot11))
+    assert await group_guard.is_group_admin(bot, event) is True
+    assert calls == []
