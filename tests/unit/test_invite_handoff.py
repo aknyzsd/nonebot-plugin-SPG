@@ -1,4 +1,4 @@
-"""群内贴邀请后私聊确认提示的交接：提示发不出去要回滚待确认房。"""
+"""群内贴邀请后私聊确认提示的交接：提示发不出去要回滚本次待确认房。"""
 
 from __future__ import annotations
 
@@ -21,20 +21,23 @@ class _FakeStore:
 
 
 class _FakeService:
-    def __init__(self, room: Room) -> None:
+    def __init__(self, room: Room, *, cancel_result: bool) -> None:
         self.store = _FakeStore()
         self.room = room
-        self.closed: list[tuple[str, int]] = []
+        self.cancel_result = cancel_result
+        self.cancelled: list[tuple[str, int]] = []
 
     async def create_pending(self, uid: str, code: str, seats: int, difficulty, **kw):
         return self.room
 
-    async def close(self, uid: str, room_id: int, *, force: bool = False):
-        self.closed.append((uid, room_id))
-        return self.room
+    async def cancel_pending(self, uid: str, room_id: int) -> bool:
+        self.cancelled.append((uid, room_id))
+        return self.cancel_result
 
 
-async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
+async def _run_invite(
+    monkeypatch, *, pending: object | None, cancel_result: bool
+) -> tuple[list[str], list[str], list[tuple[str, str, int]], _FakeService]:
     now = datetime.now(timezone.utc)
     room = Room(
         id=7,
@@ -48,7 +51,7 @@ async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
         expires_at=now,
         invite_text=INVITE_TEXT.rsplit(" ", 1)[0],
     )
-    fake_service = _FakeService(room)
+    fake_service = _FakeService(room, cancel_result=cancel_result)
     monkeypatch.setattr(handlers, "service", fake_service)
     monkeypatch.setattr(handlers.plugin_config, "spg_lianji_open", True)
 
@@ -66,11 +69,7 @@ async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
         private_calls.append({"uid": user_id, "text": text, "parent_id": parent_id})
         return False
 
-    monkeypatch.setattr(
-        handlers,
-        "invite",
-        SimpleNamespace(finish=fake_finish),
-    )
+    monkeypatch.setattr(handlers, "invite", SimpleNamespace(finish=fake_finish))
     monkeypatch.setattr(handlers, "session_scope", lambda ev, bot=None: (True, "g1"))
     monkeypatch.setattr(handlers, "event_parent_id", lambda ev, bot=None: "g1")
     monkeypatch.setattr(handlers, "send_private", fake_send_private)
@@ -79,6 +78,7 @@ async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
         "remember_confirm",
         lambda uid, action, room_id: remembered.append((uid, action, room_id)),
     )
+    monkeypatch.setattr(handlers, "peek_confirm", lambda uid: pending)
     monkeypatch.setattr(handlers, "clear_confirm", lambda uid: cleared.append(uid))
 
     event = cast(
@@ -90,10 +90,42 @@ async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
     )
     await handlers._handle_invite(cast("Bot", object()), event)
 
-    assert remembered == [("10001", "open", 7)]
     assert len(private_calls) == 1
     assert private_calls[0]["parent_id"] == "g1"
-    assert fake_service.closed == [("10001", 7)]
+    assert remembered == [("10001", "open", 7)]
+    return finished, cleared, remembered, fake_service
+
+
+async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
+    pending = SimpleNamespace(action="open", room_id=7)
+    finished, cleared, _, fake_service = await _run_invite(
+        monkeypatch, pending=pending, cancel_result=True
+    )
+
+    assert fake_service.cancelled == [("10001", 7)]
     assert cleared == ["10001"]
     assert len(finished) == 1
     assert "已取消" in finished[0]
+
+
+async def test_invite_group_prompt_failure_keeps_successor_confirmation(monkeypatch):
+    """旧请求的失败回调不能清掉后来新房间的确认槽。"""
+    pending = SimpleNamespace(action="open", room_id=8)
+    finished, cleared, _, fake_service = await _run_invite(
+        monkeypatch, pending=pending, cancel_result=False
+    )
+
+    assert fake_service.cancelled == [("10001", 7)]
+    assert cleared == []
+    assert finished == []
+
+
+async def test_invite_group_prompt_failure_does_not_close_confirmed_room(monkeypatch):
+    """发送期间已被确认的房间不再 PENDING，迟到的回滚不能关它。"""
+    finished, cleared, _, fake_service = await _run_invite(
+        monkeypatch, pending=None, cancel_result=False
+    )
+
+    assert fake_service.cancelled == [("10001", 7)]
+    assert cleared == []
+    assert finished == []

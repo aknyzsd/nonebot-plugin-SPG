@@ -39,6 +39,7 @@ from .runtime import (
     cancel_qr,
     qr_session,
     register_qr,
+    peek_confirm,
     take_confirm,
     claim_message,
     clear_confirm,
@@ -372,14 +373,23 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         if not sent:
             # 私聊提示没发出去：群里不能确认（隐私限制），也不能留下挡住房主
             # 与房号的待确认房。清理待确认状态并关闭它，让用户重新私聊发起。
-            clear_confirm(uid)
+            pending = peek_confirm(uid)
+            if (
+                pending is not None
+                and pending.action == "open"
+                and pending.room_id == room.id
+            ):
+                clear_confirm(uid)
+            cancelled = False
             try:
-                await service.close(uid, room.id)
+                # 只关闭仍是 PENDING 的房间：发送期间若已确认开房，确认优先。
+                cancelled = await service.cancel_pending(uid, room.id)
             except SpgError as error:
                 logger.info(f"spg: {error.code} uid={mask(uid)}")
-            await invite.finish(
-                "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
-            )
+            if cancelled:
+                await invite.finish(
+                    "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
+                )
         return
     await invite.finish(prompt)
 

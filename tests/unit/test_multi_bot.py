@@ -208,6 +208,12 @@ async def test_scope_whitelist_uses_session_scope_without_group_id(
     )
     assert await handlers._scope(cast("Bot", bot), event) is True
 
+    monkeypatch.setattr(handlers.plugin_config, "spg_groups", ["channel-1"])
+    monkeypatch.setattr(
+        handlers, "session_scope", lambda ev, b=None: (True, "channel-1")
+    )
+    assert await handlers._scope(cast("Bot", bot), event) is True
+
 
 @pytest.mark.asyncio
 async def test_scope_whitelist_keeps_private_events(bot, bots_registry, monkeypatch):
@@ -222,3 +228,10 @@ async def test_scope_whitelist_keeps_private_events(bot, bots_registry, monkeypa
     )
     monkeypatch.setattr(handlers, "session_scope", lambda ev, b=None: (False, ""))
     assert await handlers._scope(cast("Bot", bot), event) is True
+
+
+def test_spg_groups_accepts_numeric_and_string_ids():
+    from nonebot_plugin_spg.config import Config
+
+    config = Config(spg_groups=[87654321, "room-wxid"])
+    assert config.spg_groups == [87654321, "room-wxid"]

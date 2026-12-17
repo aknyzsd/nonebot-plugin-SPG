@@ -131,6 +131,39 @@ def test_confirm_then_quota(env):
     assert env.run(env.service.quota_used("10001")) == 1
 
 
+def test_cancel_pending_closes_unconfirmed_room(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+
+    assert env.run(env.service.cancel_pending("10001", room.id)) is True
+    closed = env.run(env.store.get_room(room.id))
+    assert closed is not None
+    assert closed.status is RoomStatus.CLOSED
+
+
+def test_cancel_pending_does_not_close_confirmed_room(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    env.run(env.service.confirm("10001", room.id))
+
+    assert env.run(env.service.cancel_pending("10001", room.id)) is False
+    after = env.run(env.store.get_room(room.id))
+    assert after is not None
+    assert after.status is RoomStatus.OPEN
+    assert env.run(env.service.quota_used("10001")) == 1
+
+
+def test_open_pending_does_not_reopen_closed_room(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    assert env.run(env.service.cancel_pending("10001", room.id)) is True
+
+    assert env.run(env.store.open_pending(room.id)) is False
+    after = env.run(env.store.get_room(room.id))
+    assert after is not None
+    assert after.status is RoomStatus.CLOSED
+
+
 def test_pending_is_exclusive(env):
     env.run(_consent(env, "10001"))
     env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))

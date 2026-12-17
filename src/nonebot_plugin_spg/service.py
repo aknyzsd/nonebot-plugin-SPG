@@ -232,9 +232,10 @@ class MatchService:
 
         await self.ensure_quota(uid)
         now = self.clock()
+        if not await self.store.open_pending(room.id):
+            raise SpgError("error.not_pending")
         room.status = RoomStatus.OPEN
         room.expires_at = now + self.room_ttl
-        await self.store.set_status(room.id, RoomStatus.OPEN)
         await self.store.add_quota(uid, _QUOTA_KIND_OPEN, room.id, now)
         return await self._require_room(room.id)
 
@@ -256,6 +257,13 @@ class MatchService:
                 await self.store.refund_quota(room.host_uid, _QUOTA_KIND_OPEN, room.id)
 
         return await self._require_room(room.id)
+
+    async def cancel_pending(self, uid: str, room_id: int) -> bool:
+        """把仍为 PENDING 的房间原子关闭；已被确认或已结束则返回 False。"""
+        room = await self._require_room(room_id)
+        if room.host_uid != uid:
+            raise SpgError("error.not_host")
+        return await self.store.close_pending(room_id)
 
     # ------------------------------------------------------------ 报名
 

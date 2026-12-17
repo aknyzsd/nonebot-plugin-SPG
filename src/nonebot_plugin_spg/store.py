@@ -309,6 +309,30 @@ class Store:
 
         await self._run(op)
 
+    async def close_pending(self, room_id: int) -> bool:
+        """仅当房间仍为 PENDING 时原子置为 CLOSED；返回是否由本次关闭。"""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE room SET status = ? WHERE id = ? AND status = ?",
+                (RoomStatus.CLOSED.value, room_id, RoomStatus.PENDING.value),
+            )
+            return cursor.rowcount == 1
+
+        return await self._run(op)
+
+    async def open_pending(self, room_id: int) -> bool:
+        """仅当房间仍为 PENDING 时原子置为 OPEN；返回是否由本次开启。"""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE room SET status = ? WHERE id = ? AND status = ?",
+                (RoomStatus.OPEN.value, room_id, RoomStatus.PENDING.value),
+            )
+            return cursor.rowcount == 1
+
+        return await self._run(op)
+
     async def bump_filled(self, room_id: int) -> bool:
         """条件自增：只有仍在 OPEN 且未满时才成功。"""
 
