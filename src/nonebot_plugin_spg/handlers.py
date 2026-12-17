@@ -32,6 +32,7 @@ from .skland import (
 )
 from .privacy import CONSENT_TEXT, roster_text
 from .runtime import (
+    PendingConfirm,
     mask,
     spec,
     drop_qr,
@@ -44,6 +45,7 @@ from .runtime import (
     claim_message,
     clear_confirm,
     group_enabled,
+    take_confirm_if,
     remember_confirm,
     board_cooldown_ok,
     set_group_enabled,
@@ -180,17 +182,18 @@ def _is_invite(event: Event) -> bool:
     return parse_invite(event.get_plaintext()) is not None
 
 
-async def _is_confirm(bot: Bot, event: Event) -> bool:
+async def _is_confirm(bot: Bot, event: Event, state: T_State) -> bool:
     # 确认只在私聊生效：群里回「确认」不能把房号带到群里。
     if session_scope(event, bot)[0]:
         return False
     text = event.get_plaintext().strip().lower()
     if text not in CONFIRM_WORDS:
         return False
-    pending = take_confirm(event.get_user_id())
+    pending = peek_confirm(event.get_user_id())
     if pending is None:
         return False
-    remember_confirm(event.get_user_id(), pending.action, pending.room_id)
+    # 把这次匹配到的确认槽带进 handler，防止规则检查与处理之间槽位被替换。
+    state["spg_confirm"] = pending
     return True
 
 
@@ -264,9 +267,13 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
 
 
 @confirm.handle()
-async def _handle_confirm(bot: Bot, event: Event) -> None:
+async def _handle_confirm(bot: Bot, event: Event, state: T_State) -> None:
     uid = event.get_user_id()
-    pending = take_confirm(uid)
+    saved = state.get("spg_confirm")
+    if not isinstance(saved, PendingConfirm):
+        return
+    # 只消费与规则匹配时同一个动作、同一个房间的确认；槽位已被替换则忽略。
+    pending = take_confirm_if(uid, saved.action, saved.room_id)
     if pending is None:  # pragma: no cover - 规则已过滤
         return
 
@@ -373,13 +380,6 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         if not sent:
             # 私聊提示没发出去：群里不能确认（隐私限制），也不能留下挡住房主
             # 与房号的待确认房。清理待确认状态并关闭它，让用户重新私聊发起。
-            pending = peek_confirm(uid)
-            if (
-                pending is not None
-                and pending.action == "open"
-                and pending.room_id == room.id
-            ):
-                clear_confirm(uid)
             cancelled = False
             try:
                 # 只关闭仍是 PENDING 的房间：发送期间若已确认开房，确认优先。
@@ -387,6 +387,15 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
             except SpgError as error:
                 logger.info(f"spg: {error.code} uid={mask(uid)}")
             if cancelled:
+                # 房间确实关掉后再清确认槽，且只清仍属于本次邀请的那个，
+                # 避免关房失败时留下无法确认的房间，也避免误伤新发起的确认。
+                pending = peek_confirm(uid)
+                if (
+                    pending is not None
+                    and pending.action == "open"
+                    and pending.room_id == room.id
+                ):
+                    clear_confirm(uid)
                 await invite.finish(
                     "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
                 )

@@ -72,6 +72,19 @@ def take_confirm(uid: str) -> PendingConfirm | None:
     return pending
 
 
+def take_confirm_if(uid: str, action: str, room_id: int) -> PendingConfirm | None:
+    """仅当当前确认槽仍指向指定动作与房间时才取走它。"""
+    pending = _pending.get(uid)
+    if pending is None:
+        return None
+    if pending.expires_at <= utcnow():
+        _pending.pop(uid, None)
+        return None
+    if pending.action != action or pending.room_id != room_id:
+        return None
+    return _pending.pop(uid, None)
+
+
 def peek_confirm(uid: str) -> PendingConfirm | None:
     """只看不取：用于多个响应器之间协商谁处理下一条消息。"""
     pending = _pending.get(uid)

@@ -21,10 +21,17 @@ class _FakeStore:
 
 
 class _FakeService:
-    def __init__(self, room: Room, *, cancel_result: bool) -> None:
+    def __init__(
+        self,
+        room: Room,
+        *,
+        cancel_result: bool,
+        cancel_error: Exception | None = None,
+    ) -> None:
         self.store = _FakeStore()
         self.room = room
         self.cancel_result = cancel_result
+        self.cancel_error = cancel_error
         self.cancelled: list[tuple[str, int]] = []
 
     async def create_pending(self, uid: str, code: str, seats: int, difficulty, **kw):
@@ -32,11 +39,17 @@ class _FakeService:
 
     async def cancel_pending(self, uid: str, room_id: int) -> bool:
         self.cancelled.append((uid, room_id))
+        if self.cancel_error is not None:
+            raise self.cancel_error
         return self.cancel_result
 
 
 async def _run_invite(
-    monkeypatch, *, pending: object | None, cancel_result: bool
+    monkeypatch,
+    *,
+    pending: object | None,
+    cancel_result: bool,
+    cancel_error: Exception | None = None,
 ) -> tuple[list[str], list[str], list[tuple[str, str, int]], _FakeService]:
     now = datetime.now(timezone.utc)
     room = Room(
@@ -51,7 +64,9 @@ async def _run_invite(
         expires_at=now,
         invite_text=INVITE_TEXT.rsplit(" ", 1)[0],
     )
-    fake_service = _FakeService(room, cancel_result=cancel_result)
+    fake_service = _FakeService(
+        room, cancel_result=cancel_result, cancel_error=cancel_error
+    )
     monkeypatch.setattr(handlers, "service", fake_service)
     monkeypatch.setattr(handlers.plugin_config, "spg_lianji_open", True)
 
@@ -124,6 +139,25 @@ async def test_invite_group_prompt_failure_does_not_close_confirmed_room(monkeyp
     """发送期间已被确认的房间不再 PENDING，迟到的回滚不能关它。"""
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=None, cancel_result=False
+    )
+
+    assert fake_service.cancelled == [("10001", 7)]
+    assert cleared == []
+    assert finished == []
+
+
+async def test_invite_group_prompt_failure_keeps_confirmation_when_close_fails(
+    monkeypatch,
+):
+    """关房失败时房间仍 PENDING，不能提前把确认槽清掉。"""
+    from nonebot_plugin_spg.model import SpgError
+
+    pending = SimpleNamespace(action="open", room_id=7)
+    finished, cleared, _, fake_service = await _run_invite(
+        monkeypatch,
+        pending=pending,
+        cancel_result=False,
+        cancel_error=SpgError("error.not_host"),
     )
 
     assert fake_service.cancelled == [("10001", 7)]
