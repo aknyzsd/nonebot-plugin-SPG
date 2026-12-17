@@ -80,13 +80,19 @@ def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
     """返回 ``(是否群聊, 群会话键)``。
 
     用 alconna 的 ``get_target`` 做跨平台判定；未知适配器回退到
-    ``group_id`` 属性探测（OneBot 系依旧可用）。私聊的会话键为空串。
+    ``group_id`` 属性探测（OneBot 系依旧可用）。NTChat 的 exporter 不会把
+    私聊 target 标记成 ``private``，按 ``room_wxid`` 归一化：
+    有 ``room_wxid`` 是群聊（会话键为它），没有则是私聊。
+    私聊的会话键为空串。
     """
     try:
         target = get_target(event, bot)
     except Exception:
         target = None
     if target is not None:
+        if target.adapter == SupportAdapter.ntchat:
+            room = str(getattr(event, "room_wxid", "") or "")
+            return (bool(room), room)
         return (not target.private, "" if target.private else target.id)
     gid = getattr(event, "group_id", None)
     return (gid is not None, str(gid) if gid is not None else "")

@@ -1,7 +1,8 @@
-"""跨平台私聊目的地：DoDo 用 island id，OneBot 临时会话用群号。"""
+"""跨平台私聊目的地与会话作用域。"""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 from fake import fake_group_message_event_v11
@@ -10,7 +11,7 @@ from nonebot_plugin_alconna import Target, SupportAdapter
 from nonebot_plugin_spg import group_guard
 
 if TYPE_CHECKING:
-    from nonebot.adapters import Bot
+    from nonebot.adapters import Bot, Event
 
 
 def _target(monkeypatch, target: Target) -> None:
@@ -54,3 +55,19 @@ async def test_send_private_passes_parent_to_target(monkeypatch):
     assert target.id == "user-id"
     assert target.private is True
     assert target.parent_id == "island-id"
+
+
+def test_ntchat_private_event_is_private(monkeypatch):
+    """alconna 的 NTChat target 永远 private=False，私聊要按 room_wxid 判定。"""
+    _target(monkeypatch, Target("wx-user", "", adapter=SupportAdapter.ntchat))
+    event = cast("Event", SimpleNamespace(room_wxid=""))
+    assert group_guard.session_scope(event, None) == (False, "")
+
+
+def test_ntchat_group_event_uses_room_id(monkeypatch):
+    _target(
+        monkeypatch,
+        Target("wx-user", "room-wxid", adapter=SupportAdapter.ntchat),
+    )
+    event = cast("Event", SimpleNamespace(room_wxid="room-wxid"))
+    assert group_guard.session_scope(event, None) == (True, "room-wxid")
