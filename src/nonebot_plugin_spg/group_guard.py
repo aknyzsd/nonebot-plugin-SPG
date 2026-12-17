@@ -69,11 +69,39 @@ def event_parent_id(event: Event, bot: Bot | None = None) -> str | None:
         target = get_target(event, bot)
     except Exception:
         return None
-    if target.private:
-        return None
     if target.adapter == SupportAdapter.dodo:
         return target.parent_id or None
+    if target.private:
+        return None
     return target.id
+
+
+def _adapter_label(adapter: object) -> str:
+    return str(getattr(adapter, "value", adapter) or "")
+
+
+def _namespace(adapter: object, bot: Bot | None = None) -> str:
+    name = _adapter_label(adapter)
+    if not name and bot is not None:
+        getter = getattr(getattr(bot, "adapter", None), "get_name", None)
+        if callable(getter):
+            name = str(getter())
+    platform = getattr(bot, "platform", "") if bot is not None else ""
+    if platform:
+        name = f"{name}/{platform}"
+    return name or "unknown"
+
+
+def group_whitelist_entry(value: int | str) -> str:
+    """把 ``spg_groups`` 配置项归一化成带适配器命名空间的群键。
+
+    历史配置里的整数群号（及纯数字字符串）按 OneBot V11 处理；其他适配器
+    的群键需写完整形式，如 ``ntchat:room-wxid``。
+    """
+    text = str(value).strip()
+    if isinstance(value, int) or text.isdigit():
+        return f"{SupportAdapter.onebot11.value}:{text}"
+    return text
 
 
 def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
@@ -83,19 +111,25 @@ def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
     ``group_id`` 属性探测（OneBot 系依旧可用）。NTChat 的 exporter 不会把
     私聊 target 标记成 ``private``，按 ``room_wxid`` 归一化：
     有 ``room_wxid`` 是群聊（会话键为它），没有则是私聊。
-    私聊的会话键为空串。
+    群会话键带适配器命名空间（如 ``OneBot V11:87654321``），不同适配器的
+    同名群不会共享白名单或开关状态。私聊的会话键为空串。
     """
     try:
         target = get_target(event, bot)
     except Exception:
         target = None
     if target is not None:
+        namespace = _namespace(target.adapter, bot)
         if target.adapter == SupportAdapter.ntchat:
             room = str(getattr(event, "room_wxid", "") or "")
-            return (bool(room), room)
-        return (not target.private, "" if target.private else target.id)
+            return (bool(room), f"{namespace}:{room}" if room else "")
+        if target.private:
+            return (False, "")
+        return (True, f"{namespace}:{target.id}")
     gid = getattr(event, "group_id", None)
-    return (gid is not None, str(gid) if gid is not None else "")
+    if gid is None:
+        return (False, "")
+    return (True, f"{_namespace(None, bot)}:{gid}")
 
 
 async def handle_misplaced(bot: Bot, event: Event, action: ActionSpec) -> None:
@@ -156,6 +190,7 @@ __all__ = [
     "board_text",
     "event_parent_id",
     "get_message_id_safe",
+    "group_whitelist_entry",
     "handle_misplaced",
     "is_group_admin",
     "recall_message",

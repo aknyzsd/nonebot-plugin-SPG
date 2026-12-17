@@ -17,6 +17,7 @@ from nonebot_plugin_spg import runtime, handlers
 class FakeBot:
     def __init__(self, self_id: str = "99999") -> None:
         self.self_id = self_id
+        self.adapter = SimpleNamespace(get_name=lambda: "OneBot V11")
 
 
 @pytest.fixture
@@ -199,18 +200,18 @@ async def test_scope_whitelist_uses_session_scope_without_group_id(
     )
 
     monkeypatch.setattr(
-        handlers, "session_scope", lambda ev, b=None: (True, "channel-1")
+        handlers, "session_scope", lambda ev, b=None: (True, "DoDo:channel-1")
     )
     assert await handlers._scope(cast("Bot", bot), event) is False
 
     monkeypatch.setattr(
-        handlers, "session_scope", lambda ev, b=None: (True, "87654321")
+        handlers, "session_scope", lambda ev, b=None: (True, "OneBot V11:87654321")
     )
     assert await handlers._scope(cast("Bot", bot), event) is True
 
-    monkeypatch.setattr(handlers.plugin_config, "spg_groups", ["channel-1"])
+    monkeypatch.setattr(handlers.plugin_config, "spg_groups", ["DoDo:channel-1"])
     monkeypatch.setattr(
-        handlers, "session_scope", lambda ev, b=None: (True, "channel-1")
+        handlers, "session_scope", lambda ev, b=None: (True, "DoDo:channel-1")
     )
     assert await handlers._scope(cast("Bot", bot), event) is True
 
@@ -233,5 +234,34 @@ async def test_scope_whitelist_keeps_private_events(bot, bots_registry, monkeypa
 def test_spg_groups_accepts_numeric_and_string_ids():
     from nonebot_plugin_spg.config import Config
 
-    config = Config(spg_groups=[87654321, "room-wxid"])
-    assert config.spg_groups == [87654321, "room-wxid"]
+    config = Config(spg_groups=[87654321, "ntchat:room-wxid"])
+    assert config.spg_groups == [87654321, "ntchat:room-wxid"]
+
+
+@pytest.mark.asyncio
+async def test_scope_dedupes_recognized_group_without_group_id(
+    bots_registry, monkeypatch
+):
+    bot1 = FakeBot("111")
+    bot2 = FakeBot("222")
+    bots_registry({"111": bot1, "222": bot2})
+    monkeypatch.setattr(
+        handlers, "session_scope", lambda ev, b=None: (True, "ntchat:room-1")
+    )
+    first = cast(
+        "Event",
+        SimpleNamespace(
+            get_user_id=lambda: "12345678",
+            get_plaintext=lambda: "卫戍 帮助",
+        ),
+    )
+    second = cast(
+        "Event",
+        SimpleNamespace(
+            get_user_id=lambda: "12345678",
+            get_plaintext=lambda: "卫戍 帮助",
+        ),
+    )
+
+    assert await handlers._scope(cast("Bot", bot1), first) is True
+    assert await handlers._scope(cast("Bot", bot2), second) is False

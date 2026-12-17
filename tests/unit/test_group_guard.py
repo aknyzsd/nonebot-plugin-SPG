@@ -40,6 +40,22 @@ def test_private_target_has_no_parent(monkeypatch):
     assert group_guard.event_parent_id(fake_group_message_event_v11(), None) is None
 
 
+def test_dodo_private_event_keeps_island_parent(monkeypatch):
+    _target(
+        monkeypatch,
+        Target(
+            "user-id",
+            "island-id",
+            channel=True,
+            private=True,
+            adapter=SupportAdapter.dodo,
+        ),
+    )
+    assert (
+        group_guard.event_parent_id(fake_group_message_event_v11(), None) == "island-id"
+    )
+
+
 async def test_send_private_passes_parent_to_target(monkeypatch):
     captured: dict[str, object] = {}
 
@@ -70,7 +86,25 @@ def test_ntchat_group_event_uses_room_id(monkeypatch):
         Target("wx-user", "room-wxid", adapter=SupportAdapter.ntchat),
     )
     event = cast("Event", SimpleNamespace(room_wxid="room-wxid"))
-    assert group_guard.session_scope(event, None) == (True, "room-wxid")
+    assert group_guard.session_scope(event, None) == (True, "ntchat:room-wxid")
+
+
+def test_session_scope_namespaces_same_group_id(monkeypatch):
+    event = cast("Event", SimpleNamespace())
+    _target(monkeypatch, Target("room-1", adapter=SupportAdapter.onebot11))
+    onebot = group_guard.session_scope(event, None)
+    _target(monkeypatch, Target("room-1", adapter=SupportAdapter.dodo))
+    dodo = group_guard.session_scope(event, None)
+
+    assert onebot == (True, "OneBot V11:room-1")
+    assert dodo == (True, "DoDo:room-1")
+    assert onebot != dodo
+
+
+def test_group_whitelist_entries_are_namespaced():
+    assert group_guard.group_whitelist_entry(87654321) == "OneBot V11:87654321"
+    assert group_guard.group_whitelist_entry("87654321") == "OneBot V11:87654321"
+    assert group_guard.group_whitelist_entry("ntchat:room-wxid") == "ntchat:room-wxid"
 
 
 async def test_superuser_only_trusted_on_onebot11(monkeypatch):

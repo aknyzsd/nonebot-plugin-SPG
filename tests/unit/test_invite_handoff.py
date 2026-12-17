@@ -13,6 +13,7 @@ from nonebot_plugin_spg import handlers
 from nonebot_plugin_spg.model import Room, Difficulty, RoomStatus
 
 INVITE_TEXT = "[f46hhhd4hde3lf]一只沙貂邀请你加入卫戍协议:规程【险境模拟】 2"
+CONFIRM_TOKEN = "123456"
 
 
 class _FakeStore:
@@ -33,8 +34,10 @@ class _FakeService:
         self.cancel_result = cancel_result
         self.cancel_error = cancel_error
         self.cancelled: list[tuple[str, int]] = []
+        self.create_kwargs: dict[str, object] = {}
 
     async def create_pending(self, uid: str, code: str, seats: int, difficulty, **kw):
+        self.create_kwargs = kw
         return self.room
 
     async def cancel_pending(self, uid: str, room_id: int) -> bool:
@@ -91,7 +94,10 @@ async def _run_invite(
     monkeypatch.setattr(
         handlers,
         "remember_confirm",
-        lambda uid, action, room_id: remembered.append((uid, action, room_id)),
+        lambda uid, action, room_id: (
+            remembered.append((uid, action, room_id)),
+            SimpleNamespace(token=CONFIRM_TOKEN),
+        )[1],
     )
     monkeypatch.setattr(handlers, "peek_confirm", lambda uid: pending)
     monkeypatch.setattr(handlers, "clear_confirm", lambda uid: cleared.append(uid))
@@ -108,11 +114,12 @@ async def _run_invite(
     assert len(private_calls) == 1
     assert private_calls[0]["parent_id"] == "g1"
     assert remembered == [("10001", "open", 7)]
+    assert fake_service.create_kwargs.get("origin_group") == "g1"
     return finished, cleared, remembered, fake_service
 
 
 async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
-    pending = SimpleNamespace(action="open", room_id=7)
+    pending = SimpleNamespace(action="open", room_id=7, token=CONFIRM_TOKEN)
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=pending, cancel_result=True
     )
@@ -125,7 +132,7 @@ async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
 
 async def test_invite_group_prompt_failure_keeps_successor_confirmation(monkeypatch):
     """旧请求的失败回调不能清掉后来新房间的确认槽。"""
-    pending = SimpleNamespace(action="open", room_id=8)
+    pending = SimpleNamespace(action="open", room_id=8, token="999999")
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=pending, cancel_result=False
     )
@@ -133,6 +140,19 @@ async def test_invite_group_prompt_failure_keeps_successor_confirmation(monkeypa
     assert fake_service.cancelled == [("10001", 7)]
     assert cleared == []
     assert finished == []
+
+
+async def test_invite_group_prompt_failure_keeps_successor_after_cancel(monkeypatch):
+    """关掉旧房成功后，也不能清掉期间新房间的确认槽。"""
+    pending = SimpleNamespace(action="open", room_id=8, token="999999")
+    finished, cleared, _, fake_service = await _run_invite(
+        monkeypatch, pending=pending, cancel_result=True
+    )
+
+    assert fake_service.cancelled == [("10001", 7)]
+    assert cleared == []
+    assert len(finished) == 1
+    assert "已取消" in finished[0]
 
 
 async def test_invite_group_prompt_failure_does_not_close_confirmed_room(monkeypatch):
@@ -152,7 +172,7 @@ async def test_invite_group_prompt_failure_keeps_confirmation_when_close_fails(
     """关房失败时房间仍 PENDING，不能提前把确认槽清掉。"""
     from nonebot_plugin_spg.model import SpgError
 
-    pending = SimpleNamespace(action="open", room_id=7)
+    pending = SimpleNamespace(action="open", room_id=7, token=CONFIRM_TOKEN)
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch,
         pending=pending,

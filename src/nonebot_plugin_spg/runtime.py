@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import time
 import asyncio
+import secrets
 from datetime import datetime, timezone, timedelta
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -38,12 +39,13 @@ service = MatchService(
 
 @dataclass
 class PendingConfirm:
-    """等用户回「确认」的那一步。只放内存，重启即失效。"""
+    """等用户回「确认 <token>」的那一步。只放内存，重启即失效。"""
 
     action: str
     room_id: int
     expires_at: datetime
     uid: str
+    token: str = ""
 
 
 _pending: dict[str, PendingConfirm] = {}
@@ -54,13 +56,16 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def remember_confirm(uid: str, action: str, room_id: int) -> None:
-    _pending[uid] = PendingConfirm(
+def remember_confirm(uid: str, action: str, room_id: int) -> PendingConfirm:
+    pending = PendingConfirm(
         action=action,
         room_id=room_id,
         expires_at=utcnow() + timedelta(minutes=plugin_config.spg_pending_ttl_minutes),
         uid=uid,
+        token=f"{secrets.randbelow(1_000_000):06d}",
     )
+    _pending[uid] = pending
+    return pending
 
 
 def take_confirm(uid: str) -> PendingConfirm | None:
@@ -72,15 +77,17 @@ def take_confirm(uid: str) -> PendingConfirm | None:
     return pending
 
 
-def take_confirm_if(uid: str, action: str, room_id: int) -> PendingConfirm | None:
-    """仅当当前确认槽仍指向指定动作与房间时才取走它。"""
+def take_confirm_if(
+    uid: str, action: str, room_id: int, token: str
+) -> PendingConfirm | None:
+    """仅当当前确认槽仍指向指定动作、房间与确认码时才取走它。"""
     pending = _pending.get(uid)
     if pending is None:
         return None
     if pending.expires_at <= utcnow():
         _pending.pop(uid, None)
         return None
-    if pending.action != action or pending.room_id != room_id:
+    if pending.action != action or pending.room_id != room_id or pending.token != token:
         return None
     return _pending.pop(uid, None)
 
@@ -134,18 +141,24 @@ def _normalize_plaintext(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text.strip())
 
 
-def claim_message(event, bot_id: str) -> bool:
+def claim_message(event, bot_id: str, group_key: str | None = None) -> bool:
     """群消息抢占去重：返回 True 表示允许本 bot 账号处理。
 
-    私聊不会跨账号重复投递，恒放行。bot_id 从 ``bot.self_id`` 传入，
-    不读 event.self_id——OneBot v12 等适配器的事件没有该字段。
+    私聊不会跨账号重复投递，恒放行。``group_key`` 是 ``session_scope`` 识别出的
+    带命名空间会话键（传空串表示私聊，不做去重）；不传时回退到旧的
+    ``event.group_id``（兼容直接调用）。bot_id 从 ``bot.self_id`` 传入，不读
+    event.self_id——OneBot v12 等适配器的事件没有该字段。
     被拒绝的尝试不刷新签名的 LRU 位置，避免高频被拒消息挤掉有效条目。
     """
-    group_id = getattr(event, "group_id", None)
-    if group_id is None:
+    if group_key is None:
+        group_id = getattr(event, "group_id", None)
+        if group_id is None:
+            return True
+        group_key = str(group_id)
+    elif not group_key:
         return True
     key = (
-        str(group_id),
+        group_key,
         event.get_user_id(),
         _normalize_plaintext(event.get_plaintext()),
     )

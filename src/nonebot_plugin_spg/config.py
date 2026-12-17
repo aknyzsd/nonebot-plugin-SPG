@@ -34,6 +34,8 @@ class Config(BaseModel):
     # 多 bot 环境：本实例只在这些群里响应；留空表示所有群都响应。
     # 同群多 bot 时按群分配给各实例，避免重复响应。
     # 群号可以是数字（OneBot）也可以是适配器的不透明字符串会话 id。
+    # 其他适配器的字符串需带命名空间，如 "ntchat:room-wxid"、"DoDo:channel-id"；
+    # 整数及纯数字字符串按 OneBot V11 群号处理。
     spg_groups: list[int | str] = Field(default_factory=list)
 
     # 业务开关

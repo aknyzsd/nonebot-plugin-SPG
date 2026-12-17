@@ -13,24 +13,54 @@ from nonebot_plugin_spg import runtime, handlers
 
 def test_take_confirm_if_ignores_other_room(monkeypatch):
     monkeypatch.setattr(runtime, "_pending", {})
-    runtime.remember_confirm("u1", "open", 7)
+    pending = runtime.remember_confirm("u1", "open", 7)
 
-    assert runtime.take_confirm_if("u1", "open", 8) is None
+    assert runtime.take_confirm_if("u1", "open", 8, pending.token) is None
     assert runtime.peek_confirm("u1") is not None
 
-    taken = runtime.take_confirm_if("u1", "open", 7)
+    taken = runtime.take_confirm_if("u1", "open", 7, pending.token)
     assert taken is not None
     assert taken.room_id == 7
     assert runtime.peek_confirm("u1") is None
 
 
+async def test_confirm_rule_requires_prompt_token(monkeypatch):
+    monkeypatch.setattr(runtime, "_pending", {})
+    pending = runtime.remember_confirm("u1", "open", 7)
+    monkeypatch.setattr(handlers, "session_scope", lambda event, bot=None: (False, ""))
+
+    def event_for(text: str):
+        return cast(
+            "Event",
+            SimpleNamespace(get_plaintext=lambda: text, get_user_id=lambda: "u1"),
+        )
+
+    assert (
+        await handlers._is_confirm(cast("Bot", object()), event_for("确认"), {})
+        is False
+    )
+    assert (
+        await handlers._is_confirm(cast("Bot", object()), event_for("确认 000000"), {})
+        is False
+    )
+    assert (
+        await handlers._is_confirm(
+            cast("Bot", object()), event_for(f"确认 {pending.token}"), {}
+        )
+        is True
+    )
+
+
 async def test_confirm_handler_ignores_replaced_confirmation_slot(monkeypatch):
     monkeypatch.setattr(runtime, "_pending", {})
-    runtime.remember_confirm("u1", "open", 7)
+    pending = runtime.remember_confirm("u1", "open", 7)
     monkeypatch.setattr(handlers, "session_scope", lambda event, bot=None: (False, ""))
     event = cast(
         "Event",
-        SimpleNamespace(get_plaintext=lambda: "确认", get_user_id=lambda: "u1"),
+        SimpleNamespace(
+            get_plaintext=lambda: f"确认 {pending.token}",
+            get_user_id=lambda: "u1",
+        ),
     )
     state: dict = {}
 

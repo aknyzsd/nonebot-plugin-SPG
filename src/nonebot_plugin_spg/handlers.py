@@ -18,7 +18,7 @@ from nonebot import logger, on_message
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 from nonebot.adapters import Bot, Event
-from nonebot_plugin_alconna import UniMessage
+from nonebot_plugin_alconna import UniMessage, SupportAdapter
 
 from .model import Room, SpgError, Difficulty, RoomStatus, ReportReason
 from .config import plugin_config
@@ -58,6 +58,7 @@ from .group_guard import (
     is_group_admin,
     event_parent_id,
     handle_misplaced,
+    group_whitelist_entry,
 )
 from .commands_spec import ParsedCommand, parse_message
 
@@ -126,13 +127,17 @@ def _usage(action_id: str) -> str:
     return f"{root} {words} {action.usage}".strip()
 
 
-def _confirm_open_text(room: Room) -> str:
+def _consent_text(token: str) -> str:
+    return f"{CONSENT_TEXT}\n请回复「同意 {token}」继续。"
+
+
+def _confirm_open_text(room: Room, token: str) -> str:
     ttl = plugin_config.spg_room_ttl_minutes
     return (
         "确认创建？\n"
         f"房号 {room.code} · {room.difficulty_display} · 空位 {room.seats}\n"
         f"创建后你的 QQ 会展示给加入这个房间的人，房间 {ttl} 分钟后自动失效。\n"
-        "回复「确认」创建，回复其他内容放弃。"
+        f"回复「确认 {token}」创建，回复其他内容放弃。"
     )
 
 
@@ -164,7 +169,7 @@ def _invite_duplicate_text(room: Room, uid: str) -> str:
         return (
             f"你刚提交过这条邀请（#{room.id} · {room.difficulty_display} · "
             f"空位 {room.remaining}），本次重复提交已忽略。\n"
-            "直接回复「确认」即可创建。"
+            "直接按上一条提示里的「确认 <确认码>」回复即可创建。"
         )
     return (
         f"这个邀请链接已经在用了：#{room.id} · {room.difficulty_display} · "
@@ -182,15 +187,50 @@ def _is_invite(event: Event) -> bool:
     return parse_invite(event.get_plaintext()) is not None
 
 
+def _valid_room_ref(raw: str) -> bool:
+    if raw.isdigit():
+        return True
+    try:
+        service.validate_code(raw)
+    except SpgError:
+        return False
+    return True
+
+
+def _is_high_confidence_dm(parsed: ParsedCommand) -> bool:
+    """群里误触撤回前，确认命令的必填参数结构合法（设计 §5.6）。"""
+    action = parsed.action
+    args = parsed.args
+    if action == "join":
+        return len(args) == 1 and _valid_room_ref(args[0])
+    if action == "match":
+        return not args or (len(args) == 1 and Difficulty.parse(args[0]) is not None)
+    if action == "cancel":
+        return not args or (len(args) == 1 and _valid_room_ref(args[0]))
+    if action == "report":
+        return (
+            len(args) >= 2
+            and _valid_room_ref(args[0])
+            and ReportReason.parse(args[1]) is not None
+        )
+    if action == "bind":
+        return True
+    if action in {"status", "close", "privacy", "forget", "unbind"}:
+        return not args
+    return False
+
+
 async def _is_confirm(bot: Bot, event: Event, state: T_State) -> bool:
     # 确认只在私聊生效：群里回「确认」不能把房号带到群里。
     if session_scope(event, bot)[0]:
         return False
-    text = event.get_plaintext().strip().lower()
-    if text not in CONFIRM_WORDS:
-        return False
     pending = peek_confirm(event.get_user_id())
     if pending is None:
+        return False
+    parts = event.get_plaintext().strip().split()
+    if len(parts) != 2 or parts[0].lower() not in CONFIRM_WORDS:
+        return False
+    if parts[1] != pending.token:
         return False
     # 把这次匹配到的确认槽带进 handler，防止规则检查与处理之间槽位被替换。
     state["spg_confirm"] = pending
@@ -201,7 +241,8 @@ async def _scope(bot: Bot, event: Event) -> bool:
     """多 bot 环境下的作用域过滤，三个响应器共用。
 
     - 忽略自己或其他 bot 账号发出的消息，避免 bot 之间互相触发形成回声；
-    - 同一进程多账号收到同一条群消息时，只处理第一次；
+    - 同一进程多账号收到同一条群消息时，只处理第一次（用识别出的会话键，
+      不只依赖 legacy group_id）；
     - 配置了 spg_groups 时，只响应指定群（跨实例按群分工）。
     """
     uid = event.get_user_id()
@@ -209,11 +250,15 @@ async def _scope(bot: Bot, event: Event) -> bool:
     if uid in bots:
         # 自己的消息回声或其他 bot 账号：一律不响应。
         return False
-    if not claim_message(event, str(bot.self_id)):
-        return False
     in_group, group_key = session_scope(event, bot)
+    if in_group and not group_key:
+        group_key = event.get_session_id()
+    if not claim_message(event, str(bot.self_id), group_key if in_group else ""):
+        return False
     if in_group and plugin_config.spg_groups:
-        return group_key in {str(group_id) for group_id in plugin_config.spg_groups}
+        return group_key in {
+            group_whitelist_entry(entry) for entry in plugin_config.spg_groups
+        }
     return True
 
 
@@ -239,7 +284,7 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
     # 群内触发私聊命令：撤回 + 私聊引导，群里不显示任何匹配信息。
     # 已关闭入口的群连撤回/引导也不做。
     if action.scope == "dm" and in_group:
-        if group_enabled(group_key):
+        if group_enabled(group_key) and _is_high_confidence_dm(parsed):
             await handle_misplaced(bot, event, action)
         return
 
@@ -261,7 +306,8 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
         logger.info(f"spg: {error.code} uid={mask(uid)}")
         reply = _error_text(error)
         if error.code == "error.need_consent":
-            remember_confirm(uid, "consent", 0)
+            pending = remember_confirm(uid, "consent", 0)
+            reply = _consent_text(pending.token)
     if reply:
         await command.send(reply)
 
@@ -273,7 +319,7 @@ async def _handle_confirm(bot: Bot, event: Event, state: T_State) -> None:
     if not isinstance(saved, PendingConfirm):
         return
     # 只消费与规则匹配时同一个动作、同一个房间的确认；槽位已被替换则忽略。
-    pending = take_confirm_if(uid, saved.action, saved.room_id)
+    pending = take_confirm_if(uid, saved.action, saved.room_id, saved.token)
     if pending is None:  # pragma: no cover - 规则已过滤
         return
 
@@ -360,19 +406,22 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
             difficulty_text=parsed.difficulty_text,
             invite_text=parsed.invite_text,
             note=parsed.note,
+            origin_group=event_parent_id(event, bot),
         )
     except SpgError as error:
         logger.info(f"spg: {error.code} uid={mask(uid)}")
-        if error.code == "error.need_consent":
-            remember_confirm(uid, "consent", 0)
         text = _error_text(error)
+        if error.code == "error.need_consent":
+            pending = remember_confirm(uid, "consent", 0)
+            text = _consent_text(pending.token)
         if in_group:
             await send_private(bot, uid, text, parent_id=event_parent_id(event, bot))
             return
         await invite.finish(text)
 
-    remember_confirm(uid, "open", room.id)
-    prompt = _confirm_open_text(room)
+    pending = remember_confirm(uid, "open", room.id)
+    confirm_token = pending.token
+    prompt = _confirm_open_text(room, pending.token)
     if in_group:
         sent = await send_private(
             bot, uid, prompt, parent_id=event_parent_id(event, bot)
@@ -394,6 +443,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
                     pending is not None
                     and pending.action == "open"
                     and pending.room_id == room.id
+                    and pending.token == confirm_token
                 ):
                     clear_confirm(uid)
                 await invite.finish(
@@ -459,17 +509,17 @@ async def _match(
         raise SpgError("error.no_open_room")
     if difficulty is not None and candidate.difficulty is not difficulty:
         # 跨级：先问一次，不直接把人塞进别的难度。
-        remember_confirm(uid, "match_join", candidate.id)
-        return _match_offer_text(candidate, difficulty)
+        pending = remember_confirm(uid, "match_join", candidate.id)
+        return _match_offer_text(candidate, difficulty, pending.token)
     room = await service.join(uid, candidate.id, _nickname(event))
     return await _after_join(bot, room, uid)
 
 
-def _match_offer_text(room: Room, wanted: Difficulty) -> str:
+def _match_offer_text(room: Room, wanted: Difficulty, token: str) -> str:
     return (
         f"没有找到「{wanted.label}」的空位。\n"
         f"找到一个「{room.difficulty_display}」的房间：空位 {room.remaining}。\n"
-        f"要加入吗？回复「确认」加入，发送「{_ROOT} 取消」或其他内容放弃。"
+        f"要加入吗？回复「确认 {token}」加入，发送「{_ROOT} 取消」或其他内容放弃。"
     )
 
 
@@ -614,7 +664,7 @@ async def _help(
         "",
         "【创建房间】把游戏邀请文案原样粘贴，末尾补空位（0-3）和可选备注：",
         "  [码]名字邀请你加入卫戍协议:规程【险境模拟】 2 晚上八点",
-        "  粘贴后回「确认」才创建；同一条邀请已有房间时会终止。",
+        "  粘贴后按提示回复「确认 <确认码>」才创建；同一条邀请已有房间时会终止。",
         "",
         f"【匹配队友】{_usage('match')} — 同级直接加入；没有同级会先降后升跨级找",
         "  跨级会私聊问你是否加入；"
@@ -802,13 +852,23 @@ async def _roster_text(room: Room) -> str:
     return roster_text(room, members, host_name)
 
 
+def _broadcast_parent_id(bot: Bot, room: Room) -> str | None:
+    """DoDo 私聊需要 island id（存在 origin_group）；OneBot 保持原私聊路由。"""
+    getter = getattr(getattr(bot, "adapter", None), "get_name", None)
+    if callable(getter) and getter() == SupportAdapter.dodo.value:
+        return room.origin_group
+    return None
+
+
 async def _broadcast_invite(bot: Bot, room: Room) -> None:
     """成团后把游戏邀请原文单独发一遍，方便队友直接复制。"""
     if not room.invite_text:
         return
     targets = {room.host_uid, *(member.uid for member in await service.roster(room.id))}
     for target in targets:
-        await send_private(bot, target, room.invite_text)
+        await send_private(
+            bot, target, room.invite_text, parent_id=_broadcast_parent_id(bot, room)
+        )
 
 
 async def _broadcast(
@@ -818,4 +878,4 @@ async def _broadcast(
     for uid in targets:
         if uid == exclude:
             continue
-        await send_private(bot, uid, text)
+        await send_private(bot, uid, text, parent_id=_broadcast_parent_id(bot, room))
