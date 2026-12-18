@@ -34,7 +34,7 @@ async def _startup() -> None:
 
 @_driver.on_shutdown
 async def _shutdown() -> None:
-    await cancel_all_qr()
+    cancel_all_qr()
     await service.store.close()
 
 

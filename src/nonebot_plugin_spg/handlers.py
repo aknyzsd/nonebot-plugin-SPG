@@ -608,7 +608,7 @@ async def _join(
 ) -> str:
     if not parsed.args:
         return f"用法：{_usage('join')}"
-    room = await _resolve_room(parsed.args[0])
+    room = await _resolve_room(parsed.args[0], split_identity(uid)[0] or None)
     if room is None:
         raise SpgError("error.room_missing")
 
@@ -689,7 +689,7 @@ async def _cancel(
     if qr_result == "completed":
         return "扫码登录已结束，无法取消。"
     if parsed.args:
-        room = await _resolve_room(parsed.args[0])
+        room = await _resolve_room(parsed.args[0], split_identity(uid)[0] or None)
         if room is None:
             raise SpgError("error.room_missing")
         await service.leave(uid, room.id)
@@ -759,7 +759,7 @@ async def _report(
 ) -> str:
     if len(parsed.args) < 2:
         return f"用法：{_usage('report')}（原因：房号无效 / 房主失联 / 信息不符）"
-    room = await _resolve_room(parsed.args[0])
+    room = await _resolve_room(parsed.args[0], split_identity(uid)[0] or None)
     if room is None:
         raise SpgError("error.room_missing")
     reason = ReportReason.parse(parsed.args[1])
@@ -1016,12 +1016,12 @@ def _nickname(event: Event) -> str:
     return str(name) if name else event.get_user_id()[-4:]
 
 
-async def _resolve_room(raw: str) -> Room | None:
+async def _resolve_room(raw: str, namespace: str | None = None) -> Room | None:
     if raw.isdigit():
         room = await service.store.get_room(int(raw))
         if room is not None and room.status.active:
             return room
-    return await service.store.find_active_by_code(raw)
+    return await service.store.find_active_by_code(raw, namespace=namespace)
 
 
 async def _roster_text(room: Room) -> str:

@@ -295,6 +295,10 @@ async def cancel_qr(uid: str) -> str:
         return "cancelled"
 
 
-async def cancel_all_qr() -> None:
-    for uid in list(_qr_sessions):
-        await cancel_qr(uid)
+def cancel_all_qr() -> None:
+    """关闭时先同步撤掉全部会话占位，再取消任务，避免逐个等待锁/发送。"""
+    sessions = list(_qr_sessions.values())
+    _qr_sessions.clear()
+    for session in sessions:
+        if session.task is not None and not session.task.done():
+            session.task.cancel()
