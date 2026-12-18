@@ -161,10 +161,13 @@ class MatchService:
             raise SpgError("error.skland_account_taken")
 
         try:
-            await self.store.set_binding(uid, account_hash, self.clock())
+            inserted = await self.store.add_binding(uid, account_hash, self.clock())
         except sqlite3.IntegrityError as error:
             # account_hash UNIQUE：并发绑定同一森空岛账号时兜底。
             raise SpgError("error.skland_account_taken") from error
+        if not inserted:
+            # 并发绑定不同账号时，先写者生效；后到者不能覆盖已绑定的 uid。
+            raise SpgError("error.skland_bind_exists")
         return account.nickname
 
     async def skland_unbind(self, uid: str) -> None:

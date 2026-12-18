@@ -137,22 +137,21 @@ async def test_invite_group_prompt_failure_keeps_successor_confirmation(monkeypa
         monkeypatch, pending=pending, cancel_result=False
     )
 
-    assert fake_service.cancelled == [("10001", 7)]
+    assert fake_service.cancelled == []
     assert cleared == []
     assert finished == []
 
 
-async def test_invite_group_prompt_failure_keeps_successor_after_cancel(monkeypatch):
-    """关掉旧房成功后，也不能清掉期间新房间的确认槽。"""
-    pending = SimpleNamespace(action="open", room_id=8, token="999999")
+async def test_invite_group_prompt_failure_keeps_reissued_prompt(monkeypatch):
+    """重发提示换了新确认码后，首次发送失败不能再关掉这个待确认房。"""
+    pending = SimpleNamespace(action="open", room_id=7, token="999999")
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=pending, cancel_result=True
     )
 
-    assert fake_service.cancelled == [("10001", 7)]
+    assert fake_service.cancelled == []
     assert cleared == []
-    assert len(finished) == 1
-    assert "已取消" in finished[0]
+    assert finished == []
 
 
 async def test_invite_group_prompt_failure_does_not_close_confirmed_room(monkeypatch):
@@ -161,7 +160,7 @@ async def test_invite_group_prompt_failure_does_not_close_confirmed_room(monkeyp
         monkeypatch, pending=None, cancel_result=False
     )
 
-    assert fake_service.cancelled == [("10001", 7)]
+    assert fake_service.cancelled == []
     assert cleared == []
     assert finished == []
 
@@ -222,4 +221,4 @@ def test_duplicate_invite_text_uses_close_for_expired_code(monkeypatch):
     )
     monkeypatch.setattr(handlers, "peek_confirm", lambda uid: None)
     text = handlers._invite_duplicate_text(room, "10001")
-    assert "关闭" in text
+    assert f"{handlers.spec.roots[0]} 关闭" in text

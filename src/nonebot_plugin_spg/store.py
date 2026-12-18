@@ -180,13 +180,20 @@ class Store:
             return
         conn = sqlite3.connect(self._path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        for index, script in enumerate(_MIGRATIONS[version:], start=version):
-            conn.executescript(script)
-            conn.execute(f"PRAGMA user_version={index + 1}")
-        conn.commit()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            for index, script in enumerate(_MIGRATIONS[version:], start=version):
+                # executescript 会隐式提交；把 schema 变更与版本标记放进同一显式事务，
+                # 避免 ALTER 已生效但 user_version 未更新时重启重放失败。
+                conn.executescript(
+                    f"BEGIN IMMEDIATE;\n{script}\n"
+                    f"PRAGMA user_version={index + 1};\nCOMMIT;"
+                )
+        except Exception:
+            conn.close()
+            raise
         self._conn = conn
 
     async def close(self) -> None:
@@ -566,6 +573,19 @@ class Store:
             )
 
         await self._run(op)
+
+    async def add_binding(self, uid: str, account_hash: str, at: datetime) -> bool:
+        """仅在 uid 未绑定时写入；已绑定返回 False，hash 冲突抛 IntegrityError。"""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "INSERT INTO skland_bind (uid, account_hash, bound_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(uid) DO NOTHING",
+                (uid, account_hash, _iso(at)),
+            )
+            return cursor.rowcount == 1
+
+        return await self._run(op)
 
     async def delete_binding(self, uid: str) -> bool:
         def op(conn: sqlite3.Connection) -> bool:

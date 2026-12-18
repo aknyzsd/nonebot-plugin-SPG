@@ -431,7 +431,13 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         await invite.finish(_invite_suffix_hint())
 
     if existing is not None:
-        detail = _invite_duplicate_text(existing, uid)
+        if existing.host_uid == uid and existing.status is RoomStatus.PENDING:
+            # 重发提示时换新确认码：新提示成为这份确认槽的唯一所有者，
+            # 首次投递的迟到失败清理会因 token 不再匹配而不再撤销房间。
+            pending = remember_confirm(uid, "open", existing.id)
+            detail = _confirm_open_text(existing, pending.token)
+        else:
+            detail = _invite_duplicate_text(existing, uid)
         if in_group:
             await send_private(bot, uid, detail, parent_id=event_parent_id(event, bot))
             return
@@ -470,26 +476,34 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         if not sent:
             # 私聊提示没发出去：群里不能确认（隐私限制），也不能留下挡住房主
             # 与房号的待确认房。清理待确认状态并关闭它，让用户重新私聊发起。
-            cancelled = False
-            try:
-                # 只关闭仍是 PENDING 的房间：发送期间若已确认开房，确认优先。
-                cancelled = await service.cancel_pending(uid, room.id)
-            except SpgError as error:
-                logger.info(f"spg: {error.code} uid={mask(uid)}")
-            if cancelled:
-                # 房间确实关掉后再清确认槽，且只清仍属于本次邀请的那个，
-                # 避免关房失败时留下无法确认的房间，也避免误伤新发起的确认。
-                pending = peek_confirm(uid)
-                if (
-                    pending is not None
-                    and pending.action == "open"
-                    and pending.room_id == room.id
-                    and pending.token == confirm_token
-                ):
-                    clear_confirm(uid)
-                await invite.finish(
-                    "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
-                )
+            current = peek_confirm(uid)
+            still_mine = (
+                current is not None
+                and current.action == "open"
+                and current.room_id == room.id
+                and current.token == confirm_token
+            )
+            # 如果期间有重发的提示换了新确认码，房间归新提示所有，首次失败不再撤销。
+            if still_mine:
+                cancelled = False
+                try:
+                    # 只关闭仍是 PENDING 的房间：发送期间若已确认开房，确认优先。
+                    cancelled = await service.cancel_pending(uid, room.id)
+                except SpgError as error:
+                    logger.info(f"spg: {error.code} uid={mask(uid)}")
+                if cancelled:
+                    # 房间确实关掉后再清确认槽，且只清仍属于本次邀请的那个。
+                    current = peek_confirm(uid)
+                    if (
+                        current is not None
+                        and current.action == "open"
+                        and current.room_id == room.id
+                        and current.token == confirm_token
+                    ):
+                        clear_confirm(uid)
+                    await invite.finish(
+                        "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
+                    )
         return
     await invite.finish(prompt)
 

@@ -117,6 +117,35 @@ def test_bind_twice_rejected(benv):
     assert benv.verifier.calls == ["cred-token"]
 
 
+def test_concurrent_bindings_do_not_overwrite(benv):
+    async def scenario():
+        await _consent(benv.service, "10001")
+        started = 0
+        barrier = asyncio.Event()
+
+        async def verifier(cred):
+            nonlocal started
+            started += 1
+            if started == 2:
+                barrier.set()
+            await barrier.wait()
+            return SklandAccount(uid=f"sk-{cred}", nickname=cred)
+
+        benv.service.skland_verify = verifier
+        return await asyncio.gather(
+            benv.service.skland_bind("10001", "cred-a"),
+            benv.service.skland_bind("10001", "cred-b"),
+            return_exceptions=True,
+        )
+
+    results = benv.run(scenario())
+    successes = [result for result in results if isinstance(result, str)]
+    failures = [result for result in results if isinstance(result, SpgError)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert failures[0].code == "error.skland_bind_exists"
+
+
 def test_one_skland_account_only_binds_one_qq(benv):
     benv.run(_consent(benv.service, "10001", "10002"))
     benv.run(benv.service.skland_bind("10001", "cred-token"))
