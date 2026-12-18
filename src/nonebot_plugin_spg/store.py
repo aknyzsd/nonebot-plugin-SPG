@@ -133,6 +133,9 @@ _MIGRATIONS: list[str] = [
         bound_at TEXT NOT NULL
     );
     """,
+    """
+    ALTER TABLE member ADD COLUMN origin_parent TEXT;
+    """,
 ]
 
 
@@ -392,13 +395,15 @@ class Store:
     async def add_member(self, member: Member) -> bool:
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.execute(
-                "INSERT OR IGNORE INTO member (room_id, uid, display_name, joined_at) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO member "
+                "(room_id, uid, display_name, joined_at, origin_parent) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     member.room_id,
                     member.uid,
                     member.display_name,
                     _iso(member.joined_at),
+                    member.origin_parent,
                 ),
             )
             return cursor.rowcount == 1
@@ -426,6 +431,7 @@ class Store:
                     uid=row["uid"],
                     display_name=row["display_name"],
                     joined_at=datetime.fromisoformat(row["joined_at"]),
+                    origin_parent=row["origin_parent"],
                 )
                 for row in rows
             ]

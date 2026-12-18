@@ -232,6 +232,15 @@ def register_qr(uid: str, scan_id: str) -> QrSession:
     return session
 
 
+def reserve_qr(uid: str) -> QrSession | None:
+    """原子占位：已有进行中的扫码会话时返回 ``None``。"""
+    if uid in _qr_sessions:
+        return None
+    session = QrSession(uid=uid, scan_id="")
+    _qr_sessions[uid] = session
+    return session
+
+
 def drop_qr(uid: str, session: QrSession | None = None) -> None:
     """结束扫码会话；传入 session 时只清理自己注册的那一次，
     避免旧任务的 finally 误删用户重新发起的新会话。"""

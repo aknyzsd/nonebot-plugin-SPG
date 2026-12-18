@@ -20,7 +20,7 @@ from nonebot.typing import T_State
 from nonebot.adapters import Bot, Event, Message
 from nonebot_plugin_alconna import Text, UniMessage, SupportAdapter
 
-from .model import Room, SpgError, Difficulty, RoomStatus, ReportReason
+from .model import Room, Member, SpgError, Difficulty, RoomStatus, ReportReason
 from .config import plugin_config
 from .invite import parse_invite
 from .skland import (
@@ -39,7 +39,7 @@ from .runtime import (
     service,
     cancel_qr,
     qr_session,
-    register_qr,
+    reserve_qr,
     peek_confirm,
     take_confirm,
     claim_message,
@@ -178,7 +178,8 @@ def _invite_duplicate_text(room: Room, uid: str) -> str:
             instruction = f"直接回复「确认 {pending.token}」即可创建。"
         else:
             instruction = (
-                f"确认码已失效，请发送「{spec.roots[0]} 取消」后重新粘贴邀请。"
+                f"确认码已失效，请发送「{spec.roots[0]} 关闭」关闭这个待确认房间后"
+                "重新粘贴邀请。"
             )
         return (
             f"你刚提交过这条邀请（#{room.id} · {room.difficulty_display} · "
@@ -364,7 +365,12 @@ async def _handle_confirm(bot: Bot, event: Event, state: T_State) -> None:
 
     if pending.action == "match_join":
         try:
-            room = await service.join(uid, pending.room_id, _nickname(event))
+            room = await service.join(
+                uid,
+                pending.room_id,
+                _nickname(event),
+                origin_parent=event_parent_id(event, bot),
+            )
         except SpgError as error:
             await confirm.finish(_error_text(error))
         await confirm.finish(await _after_join(bot, room, uid))
@@ -520,7 +526,12 @@ async def _join(
     if room is None:
         raise SpgError("error.room_missing")
 
-    updated = await service.join(uid, room.id, _nickname(event))
+    updated = await service.join(
+        uid,
+        room.id,
+        _nickname(event),
+        origin_parent=event_parent_id(event, bot),
+    )
     return await _after_join(bot, updated, uid)
 
 
@@ -546,7 +557,12 @@ async def _match(
         # 跨级：先问一次，不直接把人塞进别的难度。
         pending = remember_confirm(uid, "match_join", candidate.id)
         return _match_offer_text(candidate, difficulty, pending.token)
-    room = await service.join(uid, candidate.id, _nickname(event))
+    room = await service.join(
+        uid,
+        candidate.id,
+        _nickname(event),
+        origin_parent=event_parent_id(event, bot),
+    )
     return await _after_join(bot, room, uid)
 
 
@@ -769,30 +785,38 @@ async def _bind(
             f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。"
         )
 
-    if qr_session(uid) is not None:
+    session = reserve_qr(uid)
+    if session is None:
         return (
             "扫码登录进行中，请用鹰角网络 / 森空岛 App 扫码并确认，"
             f"或发送「{_ROOT} 取消」放弃。"
         )
 
-    scan_id = await create_scan_login()
-    qr_text = (
-        "请用鹰角网络 / 森空岛 App 扫描二维码，并在 App 里确认登录。\n"
-        f"二维码约 {plugin_config.spg_qr_timeout_seconds // 60} 分钟有效，"
-        "完成后我会私聊你结果；"
-        f"发送「{_ROOT} 取消」放弃。"
-    )
-    png = render_qr_png(qr_link(scan_id))
-    message = UniMessage()
-    if png is not None:
-        message += UniMessage.image(raw=png)
-    else:  # pragma: no cover - 未安装 qrcode 时回退为文本
-        message += f"（二维码渲染失败）登录链接：{qr_link(scan_id)}\n"
-    message += qr_text
-    await message.send(bot=bot)
-
-    session = register_qr(uid, scan_id)
     parent_id = event_parent_id(event, bot)
+    try:
+        scan_id = await create_scan_login()
+        if qr_session(uid) is not session:
+            return ""
+        session.scan_id = scan_id
+        qr_text = (
+            "请用鹰角网络 / 森空岛 App 扫描二维码，并在 App 里确认登录。\n"
+            f"二维码约 {plugin_config.spg_qr_timeout_seconds // 60} 分钟有效，"
+            "完成后我会私聊你结果；"
+            f"发送「{_ROOT} 取消」放弃。"
+        )
+        png = render_qr_png(qr_link(scan_id))
+        message = UniMessage()
+        if png is not None:
+            message += UniMessage.image(raw=png)
+        else:  # pragma: no cover - 未安装 qrcode 时回退为文本
+            message += f"（二维码渲染失败）登录链接：{qr_link(scan_id)}\n"
+        message += qr_text
+        await message.send(bot=bot)
+    except Exception:
+        drop_qr(uid, session)
+        raise
+    if qr_session(uid) is not session:
+        return ""
     session.task = asyncio.create_task(
         _qr_bind_flow(uid, scan_id, bot, session, parent_id=parent_id)
     )
@@ -809,6 +833,8 @@ async def _qr_bind_flow(
 ) -> None:
     """后台轮询扫码状态；结果只走私聊，cred 用完即弃。"""
     try:
+        if qr_session(uid) is not session:
+            return
         async with new_client() as client:
 
             async def _notify_scanned() -> None:
@@ -825,6 +851,8 @@ async def _qr_bind_flow(
                 on_scanned=_notify_scanned,
                 client=client,
             )
+        if qr_session(uid) is not session:
+            return
         nickname = await service.skland_bind(uid, cred)
         limit = await service.quota_limit_for(uid)
         await send_private(
@@ -903,30 +931,44 @@ async def _roster_text(room: Room) -> str:
     return roster_text(room, members, host_name)
 
 
-def _broadcast_parent_id(bot: Bot, room: Room) -> str | None:
-    """DoDo 私聊需要 island id（存在 origin_group）；OneBot 保持原私聊路由。"""
+def _broadcast_parent_id(
+    bot: Bot, room: Room, uid: str, members: list[Member]
+) -> str | None:
+    """DoDo 私聊需要 island id；房主用房间 origin，成员用加入时的上下文。"""
     getter = getattr(getattr(bot, "adapter", None), "get_name", None)
-    if callable(getter) and getter() == SupportAdapter.dodo.value:
+    if not callable(getter) or getter() != SupportAdapter.dodo.value:
+        return None
+    if uid == room.host_uid:
         return room.origin_group
-    return None
+    for member in members:
+        if member.uid == uid:
+            return member.origin_parent or room.origin_group
+    return room.origin_group
 
 
 async def _broadcast_invite(bot: Bot, room: Room) -> None:
     """成团后把游戏邀请原文单独发一遍，方便队友直接复制。"""
     if not room.invite_text:
         return
-    targets = {room.host_uid, *(member.uid for member in await service.roster(room.id))}
+    members = await service.roster(room.id)
+    targets = {room.host_uid, *(member.uid for member in members)}
     for target in targets:
         await send_private(
-            bot, target, room.invite_text, parent_id=_broadcast_parent_id(bot, room)
+            bot,
+            target,
+            room.invite_text,
+            parent_id=_broadcast_parent_id(bot, room, target, members),
         )
 
 
 async def _broadcast(
     bot: Bot, room: Room, text: str, *, exclude: str | None = None
 ) -> None:
-    targets = {room.host_uid, *(member.uid for member in await service.roster(room.id))}
+    members = await service.roster(room.id)
+    targets = {room.host_uid, *(member.uid for member in members)}
     for uid in targets:
         if uid == exclude:
             continue
-        await send_private(bot, uid, text, parent_id=_broadcast_parent_id(bot, room))
+        await send_private(
+            bot, uid, text, parent_id=_broadcast_parent_id(bot, room, uid, members)
+        )

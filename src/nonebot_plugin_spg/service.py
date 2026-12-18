@@ -267,7 +267,14 @@ class MatchService:
 
     # ------------------------------------------------------------ 报名
 
-    async def join(self, uid: str, room_id: int, display_name: str) -> Room:
+    async def join(
+        self,
+        uid: str,
+        room_id: int,
+        display_name: str,
+        *,
+        origin_parent: str | None = None,
+    ) -> Room:
         await self.require_consent(uid)
         room = await self._require_room(room_id)
         if room.host_uid == uid:
@@ -291,6 +298,7 @@ class MatchService:
                 uid=uid,
                 display_name=display_name,
                 joined_at=self.clock(),
+                origin_parent=origin_parent,
             )
         )
         await self.store.add_quota(uid, _QUOTA_KIND_JOIN, room.id, self.clock())

@@ -15,7 +15,7 @@ from nonebot_plugin_spg.model import Room, Difficulty, RoomStatus
 
 class _FakeService:
     async def roster(self, room_id: int):
-        return [SimpleNamespace(uid="u2")]
+        return [SimpleNamespace(uid="u2", origin_parent="member-island")]
 
 
 def _room() -> Room:
@@ -57,7 +57,7 @@ async def _run_broadcasts(monkeypatch, adapter_name: str):
 async def test_dodo_broadcasts_keep_island_parent(monkeypatch):
     calls = await _run_broadcasts(monkeypatch, "DoDo")
     assert len(calls) == 4
-    assert set(calls) == {("u1", "island-id"), ("u2", "island-id")}
+    assert set(calls) == {("u1", "island-id"), ("u2", "member-island")}
 
 
 async def test_onebot_broadcasts_keep_no_parent(monkeypatch):

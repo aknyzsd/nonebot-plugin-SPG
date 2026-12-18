@@ -195,6 +195,14 @@ def test_join_and_full(env):
     assert [member.uid for member in members] == ["10002"]
 
 
+def test_join_stores_origin_parent(env):
+    env.run(_consent(env, "10001", "10002"))
+    room_id = env.run(_open_room(env, "10001", seats=2))
+    env.run(env.service.join("10002", room_id, "凯尔希", origin_parent="island-id"))
+    members = env.run(env.service.roster(room_id))
+    assert members[0].origin_parent == "island-id"
+
+
 def test_join_own_room_rejected(env):
     env.run(_consent(env, "10001"))
     room_id = env.run(_open_room(env, "10001"))

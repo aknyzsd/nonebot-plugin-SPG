@@ -12,6 +12,14 @@ if TYPE_CHECKING:
 from nonebot_plugin_spg import runtime, handlers
 
 
+def test_reserve_qr_is_exclusive(monkeypatch):
+    monkeypatch.setattr(runtime, "_qr_sessions", {})
+    first = runtime.reserve_qr("u1")
+    assert first is not None
+    assert runtime.reserve_qr("u1") is None
+    assert runtime.qr_session("u1") is first
+
+
 @asynccontextmanager
 async def _client():
     yield object()
@@ -48,6 +56,7 @@ async def test_qr_flow_preserves_parent_for_notifications(monkeypatch):
     monkeypatch.setattr(handlers, "drop_qr", lambda uid, session=None: None)
 
     session = runtime.QrSession(uid="u1", scan_id="scan-1")
+    monkeypatch.setattr(runtime, "_qr_sessions", {"u1": session})
     await handlers._qr_bind_flow(
         "u1",
         "scan-1",
@@ -59,3 +68,27 @@ async def test_qr_flow_preserves_parent_for_notifications(monkeypatch):
     assert len(calls) == 2
     assert all(parent == "island-id" for _, parent in calls)
     assert {uid for uid, _ in calls} == {"u1"}
+
+
+async def test_qr_flow_does_not_bind_superseded_session(monkeypatch):
+    called: list[str] = []
+
+    async def fake_bind(uid, cred):
+        called.append(uid)
+        return "nick"
+
+    monkeypatch.setattr(handlers, "service", SimpleNamespace(skland_bind=fake_bind))
+    session = runtime.QrSession(uid="u1", scan_id="old")
+    monkeypatch.setattr(
+        runtime,
+        "_qr_sessions",
+        {"u1": runtime.QrSession(uid="u1", scan_id="new")},
+    )
+    await handlers._qr_bind_flow(
+        "u1",
+        "old",
+        cast("Bot", object()),
+        session,
+        parent_id=None,
+    )
+    assert called == []
