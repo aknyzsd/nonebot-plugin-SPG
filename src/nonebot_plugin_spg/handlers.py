@@ -36,6 +36,7 @@ from .runtime import (
     mask,
     spec,
     drop_qr,
+    qr_lock,
     service,
     cancel_qr,
     qr_session,
@@ -301,22 +302,28 @@ async def _reissue_open_prompt(
     """重复贴同一邀请：复用仍有效的确认码重发，成功投递后递增代次。"""
     parent_id = event_parent_id(event, bot)
     async with _invite_lock(uid):
-        pending = peek_confirm(uid)
+        current_room = await service.store.get_room(room.id)
         if (
-            pending is not None
-            and pending.action == "open"
-            and pending.room_id == room.id
+            current_room is None
+            or current_room.status is not RoomStatus.PENDING
+            or current_room.host_uid != uid
         ):
-            prompt = _confirm_open_text(room, pending.token)
+            return
+        pending = peek_confirm(uid)
+        if pending is not None:
+            if pending.action != "open" or pending.room_id != room.id:
+                return
+            prompt = _confirm_open_text(current_room, pending.token)
             if in_group:
                 if await send_private(bot, uid, prompt, parent_id=parent_id):
                     bump_confirm_generation(uid, "open", room.id, pending.token)
                 return
-            await invite.finish(prompt)
+            await invite.send(prompt)
             bump_confirm_generation(uid, "open", room.id, pending.token)
+            await invite.finish()
             return
         new_pending = remember_confirm(uid, "open", room.id)
-        prompt = _confirm_open_text(room, new_pending.token)
+        prompt = _confirm_open_text(current_room, new_pending.token)
         if in_group:
             if not await send_private(bot, uid, prompt, parent_id=parent_id):
                 if await _cancel_owned_pending(
@@ -326,7 +333,8 @@ async def _reissue_open_prompt(
                         "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
                     )
             return
-        await invite.finish(prompt)
+        await invite.send(prompt)
+        await invite.finish()
 
 
 async def _is_confirm(bot: Bot, event: Event, state: T_State) -> bool:
@@ -668,7 +676,7 @@ async def _cancel(
         if pending.action == "open" and pending.room_id:
             await service.close(uid, pending.room_id)
         return "已取消。"
-    if cancel_qr(uid):
+    if await cancel_qr(uid):
         return "已取消扫码登录。"
     if parsed.args:
         room = await _resolve_room(parsed.args[0])
@@ -769,7 +777,7 @@ async def _forget(
     in_group: bool,
     group_key: str,
 ) -> str:
-    cancel_qr(uid)
+    await cancel_qr(uid)
     await service.store.forget_user(uid)
     return "已删除你的报名记录与同意状态。"
 
@@ -925,7 +933,14 @@ async def _qr_bind_flow(
             )
         if qr_session(uid) is not session:
             return
-        nickname = await service.skland_bind(uid, cred)
+        account_hash, nickname = await service.prepare_skland_binding(uid, cred)
+        async with qr_lock(uid):
+            if qr_session(uid) is not session:
+                return
+            try:
+                await service.commit_skland_binding(uid, account_hash)
+            finally:
+                drop_qr(uid, session)
         limit = await service.quota_limit_for(uid)
         await send_private(
             bot,

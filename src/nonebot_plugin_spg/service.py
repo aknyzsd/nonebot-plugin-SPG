@@ -142,8 +142,8 @@ class MatchService:
 
     # ------------------------------------------------------------ 森空岛绑定
 
-    async def skland_bind(self, uid: str, cred: str) -> str:
-        """校验 cred 并绑定森空岛，返回账号昵称（哈希入库，凭据即弃）。"""
+    async def prepare_skland_binding(self, uid: str, cred: str) -> tuple[str, str]:
+        """校验 cred 与绑定前置，返回 (account_hash, nickname)，暂不写入。"""
         await self.require_consent(uid)
         if await self.is_skland_bound(uid):
             raise SpgError("error.skland_bind_exists")
@@ -159,7 +159,10 @@ class MatchService:
         taken_by = await self.store.hash_bound_by(account_hash)
         if taken_by is not None and taken_by != uid:
             raise SpgError("error.skland_account_taken")
+        return account_hash, account.nickname
 
+    async def commit_skland_binding(self, uid: str, account_hash: str) -> None:
+        """按同意版本条件写入绑定；并发/删除时以存储结果为准。"""
         try:
             outcome = await self.store.add_binding(
                 uid, account_hash, self.clock(), consent_version=CONSENT_VERSION
@@ -172,7 +175,12 @@ class MatchService:
         if outcome != "ok":
             # 并发绑定不同账号时，先写者生效；后到者不能覆盖已绑定的 uid。
             raise SpgError("error.skland_bind_exists")
-        return account.nickname
+
+    async def skland_bind(self, uid: str, cred: str) -> str:
+        """校验 cred 并绑定森空岛，返回账号昵称（哈希入库，凭据即弃）。"""
+        account_hash, nickname = await self.prepare_skland_binding(uid, cred)
+        await self.commit_skland_binding(uid, account_hash)
+        return nickname
 
     async def skland_unbind(self, uid: str) -> None:
         if not await self.store.delete_binding(uid):

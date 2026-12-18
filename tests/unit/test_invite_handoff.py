@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 if TYPE_CHECKING:
     from nonebot.adapters import Bot, Event
 
+from nonebot.exception import FinishedException
+
 from nonebot_plugin_spg import handlers
 from nonebot_plugin_spg.model import Room, Difficulty, RoomStatus
 
@@ -80,6 +82,7 @@ async def _run_invite(
 
     async def fake_finish(text: str) -> None:
         finished.append(text)
+        raise FinishedException()
 
     async def fake_send_private(
         bot, user_id: str, text: str, *, parent_id: str | None = None
@@ -109,7 +112,10 @@ async def _run_invite(
             get_user_id=lambda: "10001",
         ),
     )
-    await handlers._handle_invite(cast("Bot", object()), event)
+    try:
+        await handlers._handle_invite(cast("Bot", object()), event)
+    except FinishedException:
+        pass
 
     assert len(private_calls) == 1
     assert private_calls[0]["parent_id"] == "g1"
@@ -248,23 +254,41 @@ async def test_reissue_open_prompt_bumps_generation(monkeypatch):
         created_at=now,
         expires_at=now,
     )
+    sent: list[str] = []
     finished: list[str] = []
 
-    async def fake_finish(text: str) -> None:
-        finished.append(text)
+    async def fake_send(text: str) -> None:
+        sent.append(text)
 
-    monkeypatch.setattr(handlers, "invite", SimpleNamespace(finish=fake_finish))
-    monkeypatch.setattr(handlers, "event_parent_id", lambda event, bot=None: None)
-    await handlers._reissue_open_prompt(
-        cast("Bot", object()),
-        cast("Event", SimpleNamespace()),
-        "u1",
-        room,
-        in_group=False,
+    async def fake_finish(text: str = "") -> None:
+        finished.append(text)
+        raise FinishedException()
+
+    class _Store:
+        async def get_room(self, room_id: int):
+            return room
+
+    monkeypatch.setattr(handlers, "service", SimpleNamespace(store=_Store()))
+    monkeypatch.setattr(
+        handlers,
+        "invite",
+        SimpleNamespace(send=fake_send, finish=fake_finish),
     )
+    monkeypatch.setattr(handlers, "event_parent_id", lambda event, bot=None: None)
+    try:
+        await handlers._reissue_open_prompt(
+            cast("Bot", object()),
+            cast("Event", SimpleNamespace()),
+            "u1",
+            room,
+            in_group=False,
+        )
+    except FinishedException:
+        pass
 
     current = runtime.peek_confirm("u1")
     assert current is not None
     assert current.token == pending.token
     assert current.generation == 1
-    assert f"确认 {pending.token}" in finished[0]
+    assert f"确认 {pending.token}" in sent[0]
+    assert finished == [""]

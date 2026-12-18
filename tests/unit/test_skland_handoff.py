@@ -36,8 +36,11 @@ async def test_qr_flow_preserves_parent_for_notifications(monkeypatch):
         await on_scanned()
         return "cred"
 
-    async def fake_bind(uid, cred):
-        return "nick"
+    async def fake_prepare(uid, cred):
+        return "account-hash", "nick"
+
+    async def fake_commit(uid, account_hash):
+        return None
 
     async def fake_limit(uid):
         return 6
@@ -49,7 +52,8 @@ async def test_qr_flow_preserves_parent_for_notifications(monkeypatch):
         handlers,
         "service",
         SimpleNamespace(
-            skland_bind=fake_bind,
+            prepare_skland_binding=fake_prepare,
+            commit_skland_binding=fake_commit,
             quota_limit_for=fake_limit,
         ),
     )

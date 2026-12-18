@@ -236,6 +236,15 @@ class QrSession:
 
 
 _qr_sessions: dict[str, QrSession] = {}
+_qr_locks: dict[str, asyncio.Lock] = {}
+
+
+def qr_lock(uid: str) -> asyncio.Lock:
+    lock = _qr_locks.get(uid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _qr_locks[uid] = lock
+    return lock
 
 
 def qr_session(uid: str) -> QrSession | None:
@@ -265,16 +274,17 @@ def drop_qr(uid: str, session: QrSession | None = None) -> None:
     _qr_sessions.pop(uid, None)
 
 
-def cancel_qr(uid: str) -> bool:
+async def cancel_qr(uid: str) -> bool:
     """取消扫码等待；返回是否真的取消了一次。"""
-    session = _qr_sessions.pop(uid, None)
-    if session is None:
-        return False
-    if session.task is not None and not session.task.done():
-        session.task.cancel()
-    return True
+    async with qr_lock(uid):
+        session = _qr_sessions.pop(uid, None)
+        if session is None:
+            return False
+        if session.task is not None and not session.task.done():
+            session.task.cancel()
+        return True
 
 
-def cancel_all_qr() -> None:
+async def cancel_all_qr() -> None:
     for uid in list(_qr_sessions):
-        cancel_qr(uid)
+        await cancel_qr(uid)
