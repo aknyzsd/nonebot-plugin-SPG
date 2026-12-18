@@ -112,7 +112,7 @@ def event_parent_id(event: Event, bot: Bot | None = None) -> str | None:
     if target.adapter == SupportAdapter.dodo:
         return target.parent_id or None
     if target.adapter == SupportAdapter.qq:
-        if target.private and target.channel and target.parent_id:
+        if target.channel and target.parent_id:
             return target.parent_id
         return None
     if target.private:

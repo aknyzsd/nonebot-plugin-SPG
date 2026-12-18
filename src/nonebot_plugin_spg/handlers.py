@@ -61,6 +61,7 @@ from .group_guard import (
     session_scope,
     user_identity,
     is_group_admin,
+    split_identity,
     event_parent_id,
     handle_misplaced,
     group_whitelist_entry,
@@ -155,7 +156,7 @@ def _confirm_open_text(room: Room, token: str) -> str:
     return (
         "确认创建？\n"
         f"房号 {room.code} · {room.difficulty_display} · 空位 {room.seats}\n"
-        f"创建后你的 QQ 会展示给加入这个房间的人，房间 {ttl} 分钟后自动失效。\n"
+        f"创建后你的平台账号标识会展示给加入这个房间的人，房间 {ttl} 分钟后自动失效。\n"
         f"回复「确认 {token}」创建，回复其他内容放弃。"
     )
 
@@ -489,7 +490,9 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
     if not plugin_config.spg_lianji_open:
         await invite.finish(ERROR_TEXT["error.lianji_closed"])
 
-    existing = await service.store.find_active_by_code(parsed.code)
+    existing = await service.store.find_active_by_code(
+        parsed.code, namespace=split_identity(uid)[0] or None
+    )
 
     # 不带空位：分不清是房主漏填还是队友转贴（留给森空岛校验），先按现状处理。
     if parsed.seats is None:
@@ -948,29 +951,16 @@ async def _qr_bind_flow(
         async with qr_lock(uid):
             if qr_session(uid) is not session:
                 return
-            try:
-                await service.commit_skland_binding(uid, account_hash)
-                limit = await service.quota_limit_for(uid)
-                await send_private(
-                    bot,
-                    uid,
-                    f"已绑定森空岛账号「{nickname or '未知'}」。\n"
-                    f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
-                    parent_id=parent_id,
-                )
-            except SpgError as error:
-                logger.info(f"spg: {error.code} uid={mask(uid)} {dict(error.params)}")
-                text = _error_text(error)
-                if error.code == "error.skland_verify_failed":
-                    reason = str(error.params.get("reason") or "")
-                    if reason:
-                        text += f"\n原因：{reason}"
-                await send_private(bot, uid, text, parent_id=parent_id)
-            except SklandError as error:
-                logger.info(f"spg: skland qr uid={mask(uid)} {error}")
-                await send_private(bot, uid, str(error), parent_id=parent_id)
-            finally:
-                drop_qr(uid, session)
+            await service.commit_skland_binding(uid, account_hash)
+            session.committed = True
+        limit = await service.quota_limit_for(uid)
+        await send_private(
+            bot,
+            uid,
+            f"已绑定森空岛账号「{nickname or '未知'}」。\n"
+            f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
+            parent_id=parent_id,
+        )
     except asyncio.CancelledError:
         return
     except SpgError as error:

@@ -41,6 +41,16 @@ async def test_cancel_qr_reports_completed_if_finished_while_waiting(monkeypatch
     await task
 
 
+async def test_cancel_qr_does_not_undo_committed_binding(monkeypatch):
+    monkeypatch.setattr(runtime, "_qr_sessions", {})
+    monkeypatch.setattr(runtime, "_qr_locks", {})
+    session = await runtime.reserve_qr("u1")
+    assert session is not None
+    session.committed = True
+    assert await runtime.cancel_qr("u1") == "completed"
+    assert runtime.qr_session("u1") is None
+
+
 @asynccontextmanager
 async def _client():
     yield object()

@@ -25,7 +25,7 @@ from .model import (
 from .store import Store
 from .skland import SklandError, SklandAccount
 
-CONSENT_VERSION = "2026-11-10"
+CONSENT_VERSION = "2026-12-18"
 QUOTA_LIMIT = 3
 QUOTA_WINDOW = timedelta(hours=1)
 CANCEL_REFUND_WINDOW = timedelta(minutes=10)
@@ -212,7 +212,9 @@ class MatchService:
         difficulty_text = (difficulty_text or "").strip() or None
         invite_text = (invite_text or "").strip() or None
 
-        if await self.store.find_active_by_code(code):
+        if await self.store.find_active_by_code(
+            code, namespace=_identity_namespace(uid) or None
+        ):
             raise SpgError("error.code_in_use", code=code)
 
         pending = await self._host_rooms(uid)

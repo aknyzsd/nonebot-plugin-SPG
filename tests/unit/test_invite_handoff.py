@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 if TYPE_CHECKING:
     from nonebot.adapters import Bot, Event
@@ -19,7 +19,7 @@ CONFIRM_TOKEN = "123456"
 
 
 class _FakeStore:
-    async def find_active_by_code(self, code: str):
+    async def find_active_by_code(self, code: str, namespace: str | None = None):
         return None
 
 
@@ -252,7 +252,7 @@ async def test_reissue_open_prompt_bumps_generation(monkeypatch):
         host_uid="u1",
         status=RoomStatus.PENDING,
         created_at=now,
-        expires_at=now,
+        expires_at=now + timedelta(minutes=5),
     )
     sent: list[str] = []
     finished: list[str] = []

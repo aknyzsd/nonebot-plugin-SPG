@@ -279,7 +279,9 @@ class Store:
 
         return await self._run(op)
 
-    async def find_active_by_code(self, code: str) -> Room | None:
+    async def find_active_by_code(
+        self, code: str, namespace: str | None = None
+    ) -> Room | None:
         active = (
             RoomStatus.PENDING.value,
             RoomStatus.OPEN.value,
@@ -288,11 +290,19 @@ class Store:
 
         def op(conn: sqlite3.Connection) -> Room | None:
             placeholders = ",".join("?" for _ in active)
-            row = conn.execute(
+            sql = (
                 f"SELECT * FROM room WHERE code COLLATE NOCASE = ? "
-                f"AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
-                (code, *active),
-            ).fetchone()
+                f"AND status IN ({placeholders})"
+            )
+            params: list[object] = [code, *active]
+            if namespace is not None:
+                sql += (
+                    " AND instr(host_uid, '|') > 0"
+                    " AND substr(host_uid, 1, instr(host_uid, '|') - 1) = ?"
+                )
+                params.append(namespace)
+            sql += " ORDER BY id DESC LIMIT 1"
+            row = conn.execute(sql, params).fetchone()
             return _room_from_row(row) if row is not None else None
 
         return await self._run(op)

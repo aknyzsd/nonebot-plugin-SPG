@@ -233,6 +233,7 @@ class QrSession:
     uid: str
     scan_id: str
     task: asyncio.Task[None] | None = None
+    committed: bool = False
 
 
 _qr_sessions: dict[str, QrSession] = {}
@@ -286,6 +287,9 @@ async def cancel_qr(uid: str) -> str:
             # 等待期间目标会话已完成；新会话属于另一个请求，不能误删。
             return "completed"
         _qr_sessions.pop(uid, None)
+        if target.committed:
+            # 绑定已经提交，不再撤销；仅消费取消命令，避免落到房间取消。
+            return "completed"
         if target.task is not None and not target.task.done():
             target.task.cancel()
         return "cancelled"
