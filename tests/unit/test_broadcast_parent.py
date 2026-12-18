@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from nonebot.adapters import Bot
 
 from nonebot_plugin_spg import handlers
-from nonebot_plugin_spg.model import Room, Difficulty, RoomStatus
+from nonebot_plugin_spg.model import Room, Member, Difficulty, RoomStatus
 
 
 class _FakeService:
@@ -64,3 +64,20 @@ async def test_onebot_broadcasts_keep_no_parent(monkeypatch):
     calls = await _run_broadcasts(monkeypatch, "OneBot V11")
     assert len(calls) == 4
     assert set(calls) == {("u1", None), ("u2", None)}
+
+
+def test_qq_member_without_parent_does_not_fall_back_to_room_origin():
+    bot = cast(
+        "Bot",
+        SimpleNamespace(adapter=SimpleNamespace(get_name=lambda: "QQ")),
+    )
+    room = _room()
+    members = [
+        Member(
+            room_id=1,
+            uid="u2",
+            display_name="x",
+            joined_at=room.created_at,
+        )
+    ]
+    assert handlers._broadcast_parent_id(bot, room, "u2", members) is None

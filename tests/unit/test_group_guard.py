@@ -204,3 +204,20 @@ async def test_qq_guild_dm_keeps_channel_and_parent_scope(monkeypatch):
     assert target.channel is True
     assert target.private is True
     assert target.parent_id == "guild-id"
+
+
+def test_qq_parent_scope_only_for_guild_dm(monkeypatch):
+    event = cast("Event", SimpleNamespace())
+    _target(monkeypatch, Target("group-openid", adapter=SupportAdapter.qq))
+    assert group_guard.event_parent_id(event, None) is None
+    _target(
+        monkeypatch,
+        Target(
+            "user-openid",
+            "guild-id",
+            channel=True,
+            private=True,
+            adapter=SupportAdapter.qq,
+        ),
+    )
+    assert group_guard.event_parent_id(event, None) == "guild-id"

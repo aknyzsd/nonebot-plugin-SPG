@@ -1045,16 +1045,21 @@ def _broadcast_parent_id(
 ) -> str | None:
     """DoDo 私聊需要 island id；房主用房间 origin，成员用加入时的上下文。"""
     getter = getattr(getattr(bot, "adapter", None), "get_name", None)
-    if not callable(getter) or getter() not in {
-        SupportAdapter.dodo.value,
-        SupportAdapter.qq.value,
-    }:
+    if not callable(getter):
+        return None
+    adapter_name = getter()
+    if adapter_name not in {SupportAdapter.dodo.value, SupportAdapter.qq.value}:
         return None
     if uid == room.host_uid:
         return room.origin_group
     for member in members:
         if member.uid == uid:
+            if adapter_name == SupportAdapter.qq.value:
+                # QQ 普通 C2C 成员没有 parent，不能回退成房主的 guild/group id。
+                return member.origin_parent
             return member.origin_parent or room.origin_group
+    if adapter_name == SupportAdapter.qq.value:
+        return None
     return room.origin_group
 
 
