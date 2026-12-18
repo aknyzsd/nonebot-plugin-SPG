@@ -17,8 +17,8 @@ import nonebot
 from nonebot import logger, on_message
 from nonebot.rule import Rule
 from nonebot.typing import T_State
-from nonebot.adapters import Bot, Event
-from nonebot_plugin_alconna import UniMessage, SupportAdapter
+from nonebot.adapters import Bot, Event, Message
+from nonebot_plugin_alconna import Text, UniMessage, SupportAdapter
 
 from .model import Room, SpgError, Difficulty, RoomStatus, ReportReason
 from .config import plugin_config
@@ -73,7 +73,10 @@ ERROR_TEXT: dict[str, str] = {
     "error.note_too_long": "备注太长了，最多 {max} 字。",
     "error.need_consent": CONSENT_TEXT,
     "error.code_in_use": "这个房号正在使用中，换一个或等它过期。",
-    "error.pending_exists": "你有一个待确认的房间，先回复「确认」或「{root} 取消」。",
+    "error.pending_exists": (
+        "你有一个待确认的房间，请按上一条提示回复「确认 <确认码>」，"
+        "或发送「{root} 取消」。"
+    ),
     "error.room_exists": "你已经有一个进行中的房间。",
     "error.not_host": "只有房主能做这个操作。",
     "error.not_pending": "这个房间不在待确认状态。",
@@ -166,10 +169,21 @@ async def _evict_room(room: Room) -> None:
 
 def _invite_duplicate_text(room: Room, uid: str) -> str:
     if room.host_uid == uid and room.status is RoomStatus.PENDING:
+        pending = peek_confirm(uid)
+        if (
+            pending is not None
+            and pending.action == "open"
+            and pending.room_id == room.id
+        ):
+            instruction = f"直接回复「确认 {pending.token}」即可创建。"
+        else:
+            instruction = (
+                f"确认码已失效，请发送「{spec.roots[0]} 取消」后重新粘贴邀请。"
+            )
         return (
             f"你刚提交过这条邀请（#{room.id} · {room.difficulty_display} · "
             f"空位 {room.remaining}），本次重复提交已忽略。\n"
-            "直接按上一条提示里的「确认 <确认码>」回复即可创建。"
+            f"{instruction}"
         )
     return (
         f"这个邀请链接已经在用了：#{room.id} · {room.difficulty_display} · "
@@ -218,6 +232,23 @@ def _is_high_confidence_dm(parsed: ParsedCommand) -> bool:
     if action in {"status", "close", "privacy", "forget", "unbind"}:
         return not args
     return False
+
+
+def _is_plain_text_event(event: Event, bot: Bot) -> bool:
+    """撤回前确认原消息只有文本：图片、引用回复等不按命令撤回（设计 §5.6）。"""
+    if getattr(event, "reply", None) is not None:
+        return False
+    get_message = getattr(event, "get_message", None)
+    if not callable(get_message):
+        return False
+    try:
+        message = get_message()
+        if not isinstance(message, Message):
+            return False
+        uni = UniMessage.of(message, bot=bot)
+    except Exception:
+        return False
+    return bool(uni) and all(isinstance(segment, Text) for segment in uni)
 
 
 async def _is_confirm(bot: Bot, event: Event, state: T_State) -> bool:
@@ -284,7 +315,11 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
     # 群内触发私聊命令：撤回 + 私聊引导，群里不显示任何匹配信息。
     # 已关闭入口的群连撤回/引导也不做。
     if action.scope == "dm" and in_group:
-        if group_enabled(group_key) and _is_high_confidence_dm(parsed):
+        if (
+            group_enabled(group_key)
+            and _is_high_confidence_dm(parsed)
+            and _is_plain_text_event(event, bot)
+        ):
             await handle_misplaced(bot, event, action)
         return
 
@@ -295,7 +330,7 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
         return
 
     # 群内状态（开关/公告冷却）按会话键记；私聊用不到这两个状态，给空串即可。
-    if in_group and not group_enabled(group_key):
+    if in_group and not group_enabled(group_key) and action.id != "switch":
         return
 
     try:
@@ -757,17 +792,32 @@ async def _bind(
     await message.send(bot=bot)
 
     session = register_qr(uid, scan_id)
-    session.task = asyncio.create_task(_qr_bind_flow(uid, scan_id, bot, session))
+    parent_id = event_parent_id(event, bot)
+    session.task = asyncio.create_task(
+        _qr_bind_flow(uid, scan_id, bot, session, parent_id=parent_id)
+    )
     return ""
 
 
-async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") -> None:
+async def _qr_bind_flow(
+    uid: str,
+    scan_id: str,
+    bot: Bot,
+    session: "QrSession",
+    *,
+    parent_id: str | None = None,
+) -> None:
     """后台轮询扫码状态；结果只走私聊，cred 用完即弃。"""
     try:
         async with new_client() as client:
 
             async def _notify_scanned() -> None:
-                await send_private(bot, uid, "已扫码，请在 App 上确认登录。")
+                await send_private(
+                    bot,
+                    uid,
+                    "已扫码，请在 App 上确认登录。",
+                    parent_id=parent_id,
+                )
 
             cred = await complete_scan_login(
                 scan_id,
@@ -782,6 +832,7 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") 
             uid,
             f"已绑定森空岛账号「{nickname or '未知'}」。\n"
             f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
+            parent_id=parent_id,
         )
     except asyncio.CancelledError:
         return
@@ -792,10 +843,10 @@ async def _qr_bind_flow(uid: str, scan_id: str, bot: Bot, session: "QrSession") 
             reason = str(error.params.get("reason") or "")
             if reason:
                 text += f"\n原因：{reason}"
-        await send_private(bot, uid, text)
+        await send_private(bot, uid, text, parent_id=parent_id)
     except SklandError as error:
         logger.info(f"spg: skland qr uid={mask(uid)} {error}")
-        await send_private(bot, uid, str(error))
+        await send_private(bot, uid, str(error), parent_id=parent_id)
     finally:
         drop_qr(uid, session)
 

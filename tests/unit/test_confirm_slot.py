@@ -39,8 +39,12 @@ async def test_confirm_rule_requires_prompt_token(monkeypatch):
         await handlers._is_confirm(cast("Bot", object()), event_for("确认"), {})
         is False
     )
+    wrong = "000001" if pending.token == "000000" else "000000"
+    assert wrong != pending.token
     assert (
-        await handlers._is_confirm(cast("Bot", object()), event_for("确认 000000"), {})
+        await handlers._is_confirm(
+            cast("Bot", object()), event_for(f"确认 {wrong}"), {}
+        )
         is False
     )
     assert (

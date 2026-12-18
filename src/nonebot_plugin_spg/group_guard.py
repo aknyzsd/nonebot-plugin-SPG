@@ -99,8 +99,10 @@ def group_whitelist_entry(value: int | str) -> str:
     的群键需写完整形式，如 ``ntchat:room-wxid``。
     """
     text = str(value).strip()
-    if isinstance(value, int) or text.isdigit():
+    if isinstance(value, int):
         return f"{SupportAdapter.onebot11.value}:{text}"
+    if text.isdigit():
+        return f"{SupportAdapter.onebot11.value}:{int(text)}"
     return text
 
 

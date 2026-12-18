@@ -183,3 +183,25 @@ async def test_invite_group_prompt_failure_keeps_confirmation_when_close_fails(
     assert fake_service.cancelled == [("10001", 7)]
     assert cleared == []
     assert finished == []
+
+
+def test_duplicate_invite_text_reuses_existing_token(monkeypatch):
+    now = datetime.now(timezone.utc)
+    room = Room(
+        id=7,
+        code="f46hhhd4hde3lf",
+        difficulty=Difficulty.RISK,
+        seats=2,
+        filled=0,
+        host_uid="10001",
+        status=RoomStatus.PENDING,
+        created_at=now,
+        expires_at=now,
+    )
+    monkeypatch.setattr(
+        handlers,
+        "peek_confirm",
+        lambda uid: SimpleNamespace(action="open", room_id=7, token="654321"),
+    )
+    text = handlers._invite_duplicate_text(room, "10001")
+    assert "确认 654321" in text

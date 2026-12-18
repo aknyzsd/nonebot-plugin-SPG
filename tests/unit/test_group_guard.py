@@ -104,6 +104,7 @@ def test_session_scope_namespaces_same_group_id(monkeypatch):
 def test_group_whitelist_entries_are_namespaced():
     assert group_guard.group_whitelist_entry(87654321) == "OneBot V11:87654321"
     assert group_guard.group_whitelist_entry("87654321") == "OneBot V11:87654321"
+    assert group_guard.group_whitelist_entry("0087654321") == "OneBot V11:87654321"
     assert group_guard.group_whitelist_entry("ntchat:room-wxid") == "ntchat:room-wxid"
 
 
