@@ -46,6 +46,10 @@ _HOST_PENDING_LIMIT = 1
 _HOST_ACTIVE_LIMIT = 1
 
 
+def _identity_namespace(uid: str) -> str:
+    return uid.partition("|")[0] if "|" in uid else ""
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -293,6 +297,8 @@ class MatchService:
     ) -> Room:
         await self.require_consent(uid)
         room = await self._require_room(room_id)
+        if _identity_namespace(room.host_uid) != _identity_namespace(uid):
+            raise SpgError("error.room_not_open", status=room.status.value)
         if room.host_uid == uid:
             raise SpgError("error.join_own")
         if room.status is not RoomStatus.OPEN:
@@ -400,6 +406,8 @@ class MatchService:
     ) -> Room | None:
         rooms = await self.store.list_open(difficulty, limit=50)
         for room in rooms:
+            if _identity_namespace(room.host_uid) != _identity_namespace(uid):
+                continue
             if room.host_uid == uid or room.remaining <= 0:
                 continue
             members = await self.store.members(room.id)

@@ -89,6 +89,8 @@ async def send_private(
     target = Target.user(raw)
     if parent_id:
         target.parent_id = str(parent_id)
+        if namespace.split("/")[0] == SupportAdapter.qq.value:
+            target.channel = True
     try:
         await UniMessage(text).send(target, bot=bot)
         return True
@@ -110,6 +112,8 @@ def event_parent_id(event: Event, bot: Bot | None = None) -> str | None:
     if target.adapter == SupportAdapter.dodo:
         return target.parent_id or None
     if target.private:
+        if target.channel and target.parent_id:
+            return target.parent_id
         return None
     return target.id
 
@@ -156,6 +160,18 @@ def split_identity(uid: str) -> tuple[str, str]:
 
 def raw_user_id(uid: str) -> str:
     return split_identity(uid)[1]
+
+
+def identity_label(uid: str) -> str:
+    """展示用：旧版/QQ 系保留 QQ 标签，其他平台带上适配器命名空间。"""
+    namespace, raw = split_identity(uid)
+    if not namespace or namespace.split("/")[0] in {
+        SupportAdapter.onebot11.value,
+        SupportAdapter.onebot12.value,
+        SupportAdapter.qq.value,
+    }:
+        return f"QQ {raw}"
+    return f"{namespace} {raw}"
 
 
 def group_whitelist_entry(value: int | str) -> str:
@@ -260,6 +276,7 @@ __all__ = [
     "get_message_id_safe",
     "group_whitelist_entry",
     "handle_misplaced",
+    "identity_label",
     "is_group_admin",
     "raw_user_id",
     "recall_message",

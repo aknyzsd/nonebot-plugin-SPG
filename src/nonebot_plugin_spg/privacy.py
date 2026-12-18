@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from .model import Room, Member
 from .runtime import mask, spec
-from .group_guard import raw_user_id
+from .group_guard import identity_label
 
 CONSENT_TEXT = (
     "首次使用需要确认：\n"
@@ -24,12 +24,12 @@ def roster_text(room: Room, members: list[Member], host_name: str) -> str:
     lines = [
         f"房号 {room.code} · {room.difficulty_display} · "
         f"成员 {room.filled + 1}/{room.seats + 1}",
-        f"房主：{host_name}（QQ {raw_user_id(room.host_uid)}）",
+        f"房主：{host_name}（{identity_label(room.host_uid)}）",
     ]
     if members:
         lines.append(
             "队友："
-            + "、".join(f"{m.display_name}（QQ {raw_user_id(m.uid)}）" for m in members)
+            + "、".join(f"{m.display_name}（{identity_label(m.uid)}）" for m in members)
         )
     else:
         lines.append("队友：暂无")

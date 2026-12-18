@@ -136,6 +136,20 @@ _MIGRATIONS: list[str] = [
     """
     ALTER TABLE member ADD COLUMN origin_parent TEXT;
     """,
+    """
+    UPDATE room SET host_uid = 'OneBot V11|' || host_uid
+        WHERE instr(host_uid, '|') = 0;
+    UPDATE member SET uid = 'OneBot V11|' || uid
+        WHERE instr(uid, '|') = 0;
+    UPDATE consent SET uid = 'OneBot V11|' || uid
+        WHERE instr(uid, '|') = 0;
+    UPDATE quota SET uid = 'OneBot V11|' || uid
+        WHERE instr(uid, '|') = 0;
+    UPDATE report SET reporter_uid = 'OneBot V11|' || reporter_uid
+        WHERE instr(reporter_uid, '|') = 0;
+    UPDATE skland_bind SET uid = 'OneBot V11|' || uid
+        WHERE instr(uid, '|') = 0;
+    """,
 ]
 
 

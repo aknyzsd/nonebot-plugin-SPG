@@ -120,6 +120,19 @@ SPG_ACTIONS={"join":{"words":["加入","join"]}}
 这里需要注意，开房不走命令表，直接发邀请文案就行，所以没有 `open` 这个动作。
 
 
+## 升级与回滚
+
+内部用户键带适配器命名空间（如 `OneBot V11|123456`）；升级迁移会把旧版
+OneBot 的原始 uid 自动转换成带前缀的键。
+
+回滚到旧版二进制前必须同时回滚数据：把 `room.host_uid`、`member.uid`、
+`consent.uid`、`quota.uid`、`report.reporter_uid`、`skland_bind.uid` 中
+带 `OneBot V11|` 前缀的键还原为原始 QQ 号（或恢复到升级前的备份，但这会
+丢失升级后写入的数据）。只换回旧版二进制直接打开新库时，旧版按 raw uid
+查不到带命名空间的房主/成员/同意/配额/森空岛绑定记录，广播也可能在转换
+ID 时失败。
+
+
 ## 开发
 
 Python 3.10+，用 [uv](https://docs.astral.sh/uv/)：

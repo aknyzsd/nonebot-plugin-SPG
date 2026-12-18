@@ -182,3 +182,25 @@ async def test_send_private_rejects_namespace_mismatch(monkeypatch):
     )
     assert await group_guard.send_private(bot, "OneBot V11|123", "hi") is False
     assert called == []
+
+
+async def test_qq_guild_dm_keeps_channel_and_parent_scope(monkeypatch):
+    captured: dict[str, object] = {}
+
+    async def fake_send(self, target=None, bot=None, **kwargs):
+        captured["target"] = target
+
+    monkeypatch.setattr(group_guard.UniMessage, "send", fake_send)
+    bot = cast(
+        "Bot",
+        SimpleNamespace(adapter=SimpleNamespace(get_name=lambda: "QQ")),
+    )
+    assert (
+        await group_guard.send_private(bot, "QQ|openid", "hi", parent_id="guild-id")
+        is True
+    )
+    target = captured["target"]
+    assert isinstance(target, Target)
+    assert target.channel is True
+    assert target.private is True
+    assert target.parent_id == "guild-id"

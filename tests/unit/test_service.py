@@ -230,6 +230,17 @@ def test_join_own_room_rejected(env):
     assert code_of(error) == "error.join_own"
 
 
+def test_join_rejects_other_namespace(env):
+    env.run(_consent(env, "OneBot V11|10001", "Telegram|10002"))
+    room = env.run(
+        env.service.create_pending("OneBot V11|10001", "123456", 2, Difficulty.RISK)
+    )
+    env.run(env.service.confirm("OneBot V11|10001", room.id))
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.join("Telegram|10002", room.id, "x"))
+    assert code_of(error) == "error.room_not_open"
+
+
 def test_join_twice_rejected(env):
     env.run(_consent(env, "10001", "10002"))
     room_id = env.run(_open_room(env, "10001", seats=3))
