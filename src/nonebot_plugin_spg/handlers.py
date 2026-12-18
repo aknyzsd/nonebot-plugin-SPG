@@ -49,6 +49,7 @@ from .runtime import (
     remember_confirm,
     board_cooldown_ok,
     set_group_enabled,
+    bump_confirm_generation,
 )
 from .qrrender import render_qr_png
 from .group_guard import (
@@ -65,6 +66,17 @@ from .commands_spec import ParsedCommand, parse_message
 CONFIRM_WORDS = {"确认", "同意", "是", "ok", "yes"}
 
 _ROOT = spec.roots[0]
+
+_invite_locks: dict[str, asyncio.Lock] = {}
+
+
+def _invite_lock(uid: str) -> asyncio.Lock:
+    lock = _invite_locks.get(uid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _invite_locks[uid] = lock
+    return lock
+
 
 ERROR_TEXT: dict[str, str] = {
     # 模板支持 {root}（根词）与 SpgError.params 插值。
@@ -252,6 +264,71 @@ def _is_plain_text_event(event: Event, bot: Bot) -> bool:
     return bool(uni) and all(isinstance(segment, Text) for segment in uni)
 
 
+async def _cancel_owned_pending(
+    uid: str, room: Room, token: str, generation: int
+) -> bool:
+    """仅在确认槽仍属于本次提示时取消 PENDING 房；调用方应持有 uid 的邀请锁。"""
+    current = peek_confirm(uid)
+    if not (
+        current is not None
+        and current.action == "open"
+        and current.room_id == room.id
+        and current.token == token
+        and current.generation == generation
+    ):
+        return False
+    try:
+        cancelled = await service.cancel_pending(uid, room.id)
+    except SpgError as error:
+        logger.info(f"spg: {error.code} uid={mask(uid)}")
+        return False
+    if cancelled:
+        current = peek_confirm(uid)
+        if (
+            current is not None
+            and current.action == "open"
+            and current.room_id == room.id
+            and current.token == token
+            and current.generation == generation
+        ):
+            clear_confirm(uid)
+    return cancelled
+
+
+async def _reissue_open_prompt(
+    bot: Bot, event: Event, uid: str, room: Room, *, in_group: bool
+) -> None:
+    """重复贴同一邀请：复用仍有效的确认码重发，成功投递后递增代次。"""
+    parent_id = event_parent_id(event, bot)
+    async with _invite_lock(uid):
+        pending = peek_confirm(uid)
+        if (
+            pending is not None
+            and pending.action == "open"
+            and pending.room_id == room.id
+        ):
+            prompt = _confirm_open_text(room, pending.token)
+            if in_group:
+                if await send_private(bot, uid, prompt, parent_id=parent_id):
+                    bump_confirm_generation(uid, "open", room.id, pending.token)
+                return
+            await invite.finish(prompt)
+            bump_confirm_generation(uid, "open", room.id, pending.token)
+            return
+        new_pending = remember_confirm(uid, "open", room.id)
+        prompt = _confirm_open_text(room, new_pending.token)
+        if in_group:
+            if not await send_private(bot, uid, prompt, parent_id=parent_id):
+                if await _cancel_owned_pending(
+                    uid, room, new_pending.token, new_pending.generation
+                ):
+                    await invite.finish(
+                        "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
+                    )
+            return
+        await invite.finish(prompt)
+
+
 async def _is_confirm(bot: Bot, event: Event, state: T_State) -> bool:
     # 确认只在私聊生效：群里回「确认」不能把房号带到群里。
     if session_scope(event, bot)[0]:
@@ -432,16 +509,14 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
 
     if existing is not None:
         if existing.host_uid == uid and existing.status is RoomStatus.PENDING:
-            # 重发提示时换新确认码：新提示成为这份确认槽的唯一所有者，
-            # 首次投递的迟到失败清理会因 token 不再匹配而不再撤销房间。
-            pending = remember_confirm(uid, "open", existing.id)
-            detail = _confirm_open_text(existing, pending.token)
-        else:
-            detail = _invite_duplicate_text(existing, uid)
+            await _reissue_open_prompt(bot, event, uid, existing, in_group=in_group)
+            return
+        detail = _invite_duplicate_text(existing, uid)
         if in_group:
             await send_private(bot, uid, detail, parent_id=event_parent_id(event, bot))
             return
         await invite.finish(detail)
+        return
 
     difficulty = Difficulty.from_display(parsed.difficulty_text)
     try:
@@ -468,6 +543,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
 
     pending = remember_confirm(uid, "open", room.id)
     confirm_token = pending.token
+    confirm_generation = pending.generation
     prompt = _confirm_open_text(room, pending.token)
     if in_group:
         sent = await send_private(
@@ -476,31 +552,12 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
         if not sent:
             # 私聊提示没发出去：群里不能确认（隐私限制），也不能留下挡住房主
             # 与房号的待确认房。清理待确认状态并关闭它，让用户重新私聊发起。
-            current = peek_confirm(uid)
-            still_mine = (
-                current is not None
-                and current.action == "open"
-                and current.room_id == room.id
-                and current.token == confirm_token
-            )
-            # 如果期间有重发的提示换了新确认码，房间归新提示所有，首次失败不再撤销。
-            if still_mine:
-                cancelled = False
-                try:
-                    # 只关闭仍是 PENDING 的房间：发送期间若已确认开房，确认优先。
-                    cancelled = await service.cancel_pending(uid, room.id)
-                except SpgError as error:
-                    logger.info(f"spg: {error.code} uid={mask(uid)}")
+            async with _invite_lock(uid):
+                # 若期间成功重发过提示（代次已变），房间归新提示，首次失败不再撤销。
+                cancelled = await _cancel_owned_pending(
+                    uid, room, confirm_token, confirm_generation
+                )
                 if cancelled:
-                    # 房间确实关掉后再清确认槽，且只清仍属于本次邀请的那个。
-                    current = peek_confirm(uid)
-                    if (
-                        current is not None
-                        and current.action == "open"
-                        and current.room_id == room.id
-                        and current.token == confirm_token
-                    ):
-                        clear_confirm(uid)
                     await invite.finish(
                         "没能私聊发送确认提示，本次开房已取消。请私聊我重新粘贴邀请开房。"
                     )
@@ -712,6 +769,7 @@ async def _forget(
     in_group: bool,
     group_key: str,
 ) -> str:
+    cancel_qr(uid)
     await service.store.forget_user(uid)
     return "已删除你的报名记录与同意状态。"
 

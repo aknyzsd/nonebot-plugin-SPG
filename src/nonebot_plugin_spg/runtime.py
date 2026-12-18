@@ -46,6 +46,7 @@ class PendingConfirm:
     expires_at: datetime
     uid: str
     token: str = ""
+    generation: int = 0
 
 
 _pending: dict[str, PendingConfirm] = {}
@@ -90,6 +91,21 @@ def take_confirm_if(
     if pending.action != action or pending.room_id != room_id or pending.token != token:
         return None
     return _pending.pop(uid, None)
+
+
+def bump_confirm_generation(
+    uid: str, action: str, room_id: int, token: str
+) -> PendingConfirm | None:
+    """提示成功重发后递增代次，让更早的发送失败清理不再撤销房间。"""
+    pending = _pending.get(uid)
+    if pending is None:
+        return None
+    if pending.expires_at <= utcnow():
+        return None
+    if pending.action != action or pending.room_id != room_id or pending.token != token:
+        return None
+    pending.generation += 1
+    return pending
 
 
 def peek_confirm(uid: str) -> PendingConfirm | None:

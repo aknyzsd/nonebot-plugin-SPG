@@ -96,7 +96,7 @@ async def _run_invite(
         "remember_confirm",
         lambda uid, action, room_id: (
             remembered.append((uid, action, room_id)),
-            SimpleNamespace(token=CONFIRM_TOKEN),
+            SimpleNamespace(token=CONFIRM_TOKEN, generation=0),
         )[1],
     )
     monkeypatch.setattr(handlers, "peek_confirm", lambda uid: pending)
@@ -119,7 +119,9 @@ async def _run_invite(
 
 
 async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
-    pending = SimpleNamespace(action="open", room_id=7, token=CONFIRM_TOKEN)
+    pending = SimpleNamespace(
+        action="open", room_id=7, token=CONFIRM_TOKEN, generation=0
+    )
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=pending, cancel_result=True
     )
@@ -132,7 +134,7 @@ async def test_invite_group_prompt_failure_rolls_back_pending(monkeypatch):
 
 async def test_invite_group_prompt_failure_keeps_successor_confirmation(monkeypatch):
     """旧请求的失败回调不能清掉后来新房间的确认槽。"""
-    pending = SimpleNamespace(action="open", room_id=8, token="999999")
+    pending = SimpleNamespace(action="open", room_id=8, token="999999", generation=0)
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=pending, cancel_result=False
     )
@@ -144,7 +146,9 @@ async def test_invite_group_prompt_failure_keeps_successor_confirmation(monkeypa
 
 async def test_invite_group_prompt_failure_keeps_reissued_prompt(monkeypatch):
     """重发提示换了新确认码后，首次发送失败不能再关掉这个待确认房。"""
-    pending = SimpleNamespace(action="open", room_id=7, token="999999")
+    pending = SimpleNamespace(
+        action="open", room_id=7, token=CONFIRM_TOKEN, generation=1
+    )
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch, pending=pending, cancel_result=True
     )
@@ -171,7 +175,9 @@ async def test_invite_group_prompt_failure_keeps_confirmation_when_close_fails(
     """关房失败时房间仍 PENDING，不能提前把确认槽清掉。"""
     from nonebot_plugin_spg.model import SpgError
 
-    pending = SimpleNamespace(action="open", room_id=7, token=CONFIRM_TOKEN)
+    pending = SimpleNamespace(
+        action="open", room_id=7, token=CONFIRM_TOKEN, generation=0
+    )
     finished, cleared, _, fake_service = await _run_invite(
         monkeypatch,
         pending=pending,
@@ -222,3 +228,43 @@ def test_duplicate_invite_text_uses_close_for_expired_code(monkeypatch):
     monkeypatch.setattr(handlers, "peek_confirm", lambda uid: None)
     text = handlers._invite_duplicate_text(room, "10001")
     assert f"{handlers.spec.roots[0]} 关闭" in text
+
+
+async def test_reissue_open_prompt_bumps_generation(monkeypatch):
+    from nonebot_plugin_spg import runtime
+
+    monkeypatch.setattr(runtime, "_pending", {})
+    monkeypatch.setattr(handlers, "_invite_locks", {})
+    pending = runtime.remember_confirm("u1", "open", 7)
+    now = datetime.now(timezone.utc)
+    room = Room(
+        id=7,
+        code="f46hhhd4hde3lf",
+        difficulty=Difficulty.RISK,
+        seats=2,
+        filled=0,
+        host_uid="u1",
+        status=RoomStatus.PENDING,
+        created_at=now,
+        expires_at=now,
+    )
+    finished: list[str] = []
+
+    async def fake_finish(text: str) -> None:
+        finished.append(text)
+
+    monkeypatch.setattr(handlers, "invite", SimpleNamespace(finish=fake_finish))
+    monkeypatch.setattr(handlers, "event_parent_id", lambda event, bot=None: None)
+    await handlers._reissue_open_prompt(
+        cast("Bot", object()),
+        cast("Event", SimpleNamespace()),
+        "u1",
+        room,
+        in_group=False,
+    )
+
+    current = runtime.peek_confirm("u1")
+    assert current is not None
+    assert current.token == pending.token
+    assert current.generation == 1
+    assert f"确认 {pending.token}" in finished[0]

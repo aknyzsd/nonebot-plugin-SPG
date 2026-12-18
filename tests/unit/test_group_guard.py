@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -126,3 +127,31 @@ async def test_superuser_only_trusted_on_onebot11(monkeypatch):
     _target(monkeypatch, Target("12345", adapter=SupportAdapter.onebot11))
     assert await group_guard.is_group_admin(bot, event) is True
     assert calls == []
+
+
+async def test_recall_requires_admin_and_recent_message(monkeypatch):
+    called: list[object] = []
+
+    async def fake_recall(**kwargs):
+        called.append(kwargs)
+
+    async def fake_call_api(*args, **kwargs):
+        return {"role": "admin"}
+
+    bot = cast(
+        "Bot",
+        SimpleNamespace(
+            self_id="99999",
+            adapter=SimpleNamespace(get_name=lambda: "OneBot V11"),
+            call_api=fake_call_api,
+        ),
+    )
+    monkeypatch.setattr(group_guard, "message_recall", fake_recall)
+
+    recent = fake_group_message_event_v11(time=int(time.time()))
+    assert await group_guard.recall_message(bot, recent) is True
+    assert len(called) == 1
+
+    old = fake_group_message_event_v11(time=1000000)
+    assert await group_guard.recall_message(bot, old) is False
+    assert len(called) == 1

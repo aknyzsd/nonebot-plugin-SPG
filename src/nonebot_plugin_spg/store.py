@@ -574,16 +574,23 @@ class Store:
 
         await self._run(op)
 
-    async def add_binding(self, uid: str, account_hash: str, at: datetime) -> bool:
-        """仅在 uid 未绑定时写入；已绑定返回 False，hash 冲突抛 IntegrityError。"""
+    async def add_binding(
+        self, uid: str, account_hash: str, at: datetime, *, consent_version: str
+    ) -> str:
+        """在 uid 仍有指定版本同意且未绑定时写入；返回 ok/bound/need_consent。"""
 
-        def op(conn: sqlite3.Connection) -> bool:
+        def op(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT version FROM consent WHERE uid = ?", (uid,)
+            ).fetchone()
+            if row is None or row["version"] != consent_version:
+                return "need_consent"
             cursor = conn.execute(
                 "INSERT INTO skland_bind (uid, account_hash, bound_at) "
                 "VALUES (?, ?, ?) ON CONFLICT(uid) DO NOTHING",
                 (uid, account_hash, _iso(at)),
             )
-            return cursor.rowcount == 1
+            return "ok" if cursor.rowcount == 1 else "bound"
 
         return await self._run(op)
 

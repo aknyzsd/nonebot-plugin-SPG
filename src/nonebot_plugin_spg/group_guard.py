@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import time
+
 from nonebot import logger
 from nonebot.adapters import Bot, Event
 from nonebot_plugin_alconna import (
@@ -21,9 +23,41 @@ from .runtime import mask, spec
 from .commands_spec import ActionSpec
 
 
+async def _can_recall(bot: Bot, event: Event) -> bool:
+    """撤回策略：仅 OneBot V11 群消息，bot 是管理员，且消息未超过 2 分钟。"""
+    if not plugin_config.spg_recall:
+        return False
+    try:
+        target = get_target(event, bot)
+    except Exception:
+        return False
+    if target.adapter != SupportAdapter.onebot11 or target.private:
+        return False
+    timestamp = getattr(event, "time", None)
+    if not isinstance(timestamp, (int, float)):
+        return False
+    age = time.time() - float(timestamp)
+    if not 0 <= age <= 120:
+        return False
+    group_id = getattr(event, "group_id", None)
+    if group_id is None:
+        return False
+    try:
+        info = await bot.call_api(
+            "get_group_member_info",
+            group_id=int(group_id),
+            user_id=int(bot.self_id),
+        )
+    except Exception:
+        return False
+    return isinstance(info, dict) and info.get("role") in ("admin", "owner")
+
+
 async def recall_message(bot: Bot, event: Event) -> bool:
-    """尽力撤回触发消息；不支持的平台或失败就放弃，绝不打扰用户。"""
+    """满足撤回策略时尽力撤回触发消息；不支持的平台或失败就放弃。"""
     message_id = get_message_id_safe(event)
+    if not await _can_recall(bot, event):
+        return False
     try:
         await message_recall(event=event, bot=bot)
         return True
