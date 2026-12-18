@@ -242,16 +242,17 @@ class MatchService:
         room = await self._require_room(room_id)
         if room.host_uid != uid:
             raise SpgError("error.not_host")
-        if room.status is not RoomStatus.PENDING:
+        if room.status is not RoomStatus.PENDING or room.expires_at <= self.clock():
             raise SpgError("error.not_pending")
 
         await self.ensure_quota(uid)
         now = self.clock()
-        if not await self.store.open_pending(room.id, now + self.room_ttl):
+        if not await self.store.open_pending_and_charge(
+            room.id, now + self.room_ttl, now, uid, _QUOTA_KIND_OPEN
+        ):
             raise SpgError("error.not_pending")
         room.status = RoomStatus.OPEN
         room.expires_at = now + self.room_ttl
-        await self.store.add_quota(uid, _QUOTA_KIND_OPEN, room.id, now)
         return await self._require_room(room.id)
 
     async def close(self, uid: str, room_id: int, *, force: bool = False) -> Room:

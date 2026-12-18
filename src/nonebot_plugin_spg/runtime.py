@@ -277,13 +277,17 @@ def drop_qr(uid: str, session: QrSession | None = None) -> None:
 
 async def cancel_qr(uid: str) -> str:
     """取消扫码等待；返回 cancelled / completed / none。"""
-    had_session = uid in _qr_sessions
+    target = _qr_sessions.get(uid)
+    if target is None:
+        return "none"
     async with qr_lock(uid):
-        session = _qr_sessions.pop(uid, None)
-        if session is None:
-            return "completed" if had_session else "none"
-        if session.task is not None and not session.task.done():
-            session.task.cancel()
+        current = _qr_sessions.get(uid)
+        if current is not target:
+            # 等待期间目标会话已完成；新会话属于另一个请求，不能误删。
+            return "completed"
+        _qr_sessions.pop(uid, None)
+        if target.task is not None and not target.task.done():
+            target.task.cancel()
         return "cancelled"
 
 

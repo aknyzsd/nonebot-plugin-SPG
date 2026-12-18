@@ -82,7 +82,11 @@ async def send_private(
     ``parent_id``：目标用户来自群/频道上下文时传入其父会话 id，
     OneBot 系会据此走临时会话路由（对方不是好友也能送达）。
     """
-    target = Target.user(str(user_id))
+    namespace, raw = split_identity(str(user_id))
+    if namespace and namespace != _namespace(None, bot):
+        logger.debug(f"spg: 私聊目标命名空间不匹配 {mask(str(user_id))}")
+        return False
+    target = Target.user(raw)
     if parent_id:
         target.parent_id = str(parent_id)
     try:
@@ -124,6 +128,34 @@ def _namespace(adapter: object, bot: Bot | None = None) -> str:
     if platform:
         name = f"{name}/{platform}"
     return name or "unknown"
+
+
+_IDENTITY_SEP = "|"
+
+
+def user_identity(event: Event, bot: Bot | None = None) -> str:
+    """带适配器命名空间的内部用户键；未知命名空间时退回原始 id（测试兼容）。"""
+    try:
+        target = get_target(event, bot)
+        adapter = target.adapter if target is not None else None
+    except Exception:
+        adapter = None
+    namespace = _namespace(adapter, bot)
+    raw = str(event.get_user_id())
+    if namespace == "unknown":
+        return raw
+    return f"{namespace}{_IDENTITY_SEP}{raw}"
+
+
+def split_identity(uid: str) -> tuple[str, str]:
+    if _IDENTITY_SEP in uid:
+        namespace, _, raw = uid.partition(_IDENTITY_SEP)
+        return namespace, raw
+    return "", uid
+
+
+def raw_user_id(uid: str) -> str:
+    return split_identity(uid)[1]
 
 
 def group_whitelist_entry(value: int | str) -> str:
@@ -170,7 +202,7 @@ def session_scope(event: Event, bot: Bot | None = None) -> tuple[bool, str]:
 
 async def handle_misplaced(bot: Bot, event: Event, action: ActionSpec) -> None:
     """私聊命令在群里被触发：撤回 + 私聊引导，群里不留可用信息。"""
-    user_id = event.get_user_id()
+    user_id = user_identity(event, bot)
     recalled = False
     if plugin_config.spg_recall:
         recalled = await recall_message(bot, event)
@@ -229,7 +261,10 @@ __all__ = [
     "group_whitelist_entry",
     "handle_misplaced",
     "is_group_admin",
+    "raw_user_id",
     "recall_message",
     "send_private",
     "session_scope",
+    "split_identity",
+    "user_identity",
 ]

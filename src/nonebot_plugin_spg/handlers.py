@@ -35,6 +35,7 @@ from .runtime import (
     PendingConfirm,
     mask,
     spec,
+    utcnow,
     drop_qr,
     qr_lock,
     service,
@@ -55,8 +56,10 @@ from .runtime import (
 from .qrrender import render_qr_png
 from .group_guard import (
     board_text,
+    raw_user_id,
     send_private,
     session_scope,
+    user_identity,
     is_group_admin,
     event_parent_id,
     handle_misplaced,
@@ -307,6 +310,7 @@ async def _reissue_open_prompt(
             current_room is None
             or current_room.status is not RoomStatus.PENDING
             or current_room.host_uid != uid
+            or current_room.expires_at <= utcnow()
         ):
             return
         pending = peek_confirm(uid)
@@ -341,7 +345,7 @@ async def _is_confirm(bot: Bot, event: Event, state: T_State) -> bool:
     # 确认只在私聊生效：群里回「确认」不能把房号带到群里。
     if session_scope(event, bot)[0]:
         return False
-    pending = peek_confirm(event.get_user_id())
+    pending = peek_confirm(user_identity(event, bot))
     if pending is None:
         return False
     parts = event.get_plaintext().strip().split()
@@ -396,7 +400,7 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
     in_group, group_key = session_scope(event, bot)
     if in_group and not group_key:  # pragma: no cover - 群消息一定有会话键
         group_key = event.get_session_id()
-    uid = event.get_user_id()
+    uid = user_identity(event, bot)
 
     # 群内触发私聊命令：撤回 + 私聊引导，群里不显示任何匹配信息。
     # 已关闭入口的群连撤回/引导也不做。
@@ -435,7 +439,7 @@ async def _handle_command(bot: Bot, event: Event, state: T_State) -> None:
 
 @confirm.handle()
 async def _handle_confirm(bot: Bot, event: Event, state: T_State) -> None:
-    uid = event.get_user_id()
+    uid = user_identity(event, bot)
     saved = state.get("spg_confirm")
     if not isinstance(saved, PendingConfirm):
         return
@@ -479,7 +483,7 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
     if parsed is None:  # pragma: no cover - 规则已过滤
         return
 
-    uid = event.get_user_id()
+    uid = user_identity(event, bot)
     in_group = session_scope(event, bot)[0]
 
     if not plugin_config.spg_lianji_open:
@@ -718,7 +722,8 @@ async def _status(
         lines.append(f"  空位 {room.remaining} · 房号 {room.code}")
     for room in status.joined:
         lines.append(
-            f"我加入的：#{room.id} {room.difficulty.label} 房主 {room.host_uid[:4]}***"
+            f"我加入的：#{room.id} {room.difficulty.label} "
+            f"房主 {raw_user_id(room.host_uid)[:4]}***"
         )
     if len(lines) == 1:
         lines.append("当前没有房间。")
@@ -945,16 +950,27 @@ async def _qr_bind_flow(
                 return
             try:
                 await service.commit_skland_binding(uid, account_hash)
+                limit = await service.quota_limit_for(uid)
+                await send_private(
+                    bot,
+                    uid,
+                    f"已绑定森空岛账号「{nickname or '未知'}」。\n"
+                    f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
+                    parent_id=parent_id,
+                )
+            except SpgError as error:
+                logger.info(f"spg: {error.code} uid={mask(uid)} {dict(error.params)}")
+                text = _error_text(error)
+                if error.code == "error.skland_verify_failed":
+                    reason = str(error.params.get("reason") or "")
+                    if reason:
+                        text += f"\n原因：{reason}"
+                await send_private(bot, uid, text, parent_id=parent_id)
+            except SklandError as error:
+                logger.info(f"spg: skland qr uid={mask(uid)} {error}")
+                await send_private(bot, uid, str(error), parent_id=parent_id)
             finally:
                 drop_qr(uid, session)
-        limit = await service.quota_limit_for(uid)
-        await send_private(
-            bot,
-            uid,
-            f"已绑定森空岛账号「{nickname or '未知'}」。\n"
-            f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。",
-            parent_id=parent_id,
-        )
     except asyncio.CancelledError:
         return
     except SpgError as error:

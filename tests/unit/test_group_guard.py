@@ -155,3 +155,30 @@ async def test_recall_requires_admin_and_recent_message(monkeypatch):
     old = fake_group_message_event_v11(time=1000000)
     assert await group_guard.recall_message(bot, old) is False
     assert len(called) == 1
+
+
+def test_user_identity_includes_adapter_namespace(monkeypatch):
+    event = cast("Event", SimpleNamespace(get_user_id=lambda: "12345"))
+    _target(monkeypatch, Target("group", adapter=SupportAdapter.onebot11))
+    onebot = group_guard.user_identity(event, None)
+    _target(monkeypatch, Target("group", adapter=SupportAdapter.dodo))
+    dodo = group_guard.user_identity(event, None)
+
+    assert onebot == "OneBot V11|12345"
+    assert dodo == "DoDo|12345"
+    assert group_guard.raw_user_id(onebot) == "12345"
+
+
+async def test_send_private_rejects_namespace_mismatch(monkeypatch):
+    called: list[object] = []
+
+    async def fake_send(self, target=None, bot=None, **kwargs):
+        called.append(target)
+
+    monkeypatch.setattr(group_guard.UniMessage, "send", fake_send)
+    bot = cast(
+        "Bot",
+        SimpleNamespace(adapter=SimpleNamespace(get_name=lambda: "DoDo")),
+    )
+    assert await group_guard.send_private(bot, "OneBot V11|123", "hi") is False
+    assert called == []

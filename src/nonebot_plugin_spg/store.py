@@ -331,21 +331,57 @@ class Store:
 
         return await self._run(op)
 
-    async def open_pending(self, room_id: int, expires_at: datetime) -> bool:
+    async def open_pending(
+        self, room_id: int, expires_at: datetime, now: datetime
+    ) -> bool:
         """仅当房间仍为 PENDING 时原子置为 OPEN 并写入新过期时间。"""
 
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.execute(
                 "UPDATE room SET status = ?, expires_at = ? "
-                "WHERE id = ? AND status = ?",
+                "WHERE id = ? AND status = ? AND expires_at > ?",
                 (
                     RoomStatus.OPEN.value,
                     _iso(expires_at),
                     room_id,
                     RoomStatus.PENDING.value,
+                    _iso(now),
                 ),
             )
             return cursor.rowcount == 1
+
+        return await self._run(op)
+
+    async def open_pending_and_charge(
+        self,
+        room_id: int,
+        expires_at: datetime,
+        now: datetime,
+        uid: str,
+        kind: str,
+    ) -> bool:
+        """同一事务内把 PENDING 房置为 OPEN 并记一次配额，二者一起提交。"""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE room SET status = ?, expires_at = ? "
+                "WHERE id = ? AND status = ? AND expires_at > ?",
+                (
+                    RoomStatus.OPEN.value,
+                    _iso(expires_at),
+                    room_id,
+                    RoomStatus.PENDING.value,
+                    _iso(now),
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            conn.execute(
+                "INSERT INTO quota (uid, kind, room_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (uid, kind, room_id, _iso(now)),
+            )
+            return True
 
         return await self._run(op)
 
