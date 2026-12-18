@@ -676,8 +676,11 @@ async def _cancel(
         if pending.action == "open" and pending.room_id:
             await service.close(uid, pending.room_id)
         return "已取消。"
-    if await cancel_qr(uid):
+    qr_result = await cancel_qr(uid)
+    if qr_result == "cancelled":
         return "已取消扫码登录。"
+    if qr_result == "completed":
+        return "扫码登录已结束，无法取消。"
     if parsed.args:
         room = await _resolve_room(parsed.args[0])
         if room is None:
@@ -865,7 +868,7 @@ async def _bind(
             f"本小时配额上限提升为 {limit} 次；发送「卫戍 解绑」可解除绑定。"
         )
 
-    session = reserve_qr(uid)
+    session = await reserve_qr(uid)
     if session is None:
         return (
             "扫码登录进行中，请用鹰角网络 / 森空岛 App 扫码并确认，"
@@ -892,6 +895,9 @@ async def _bind(
             message += f"（二维码渲染失败）登录链接：{qr_link(scan_id)}\n"
         message += qr_text
         await message.send(bot=bot)
+    except asyncio.CancelledError:
+        drop_qr(uid, session)
+        raise
     except Exception:
         drop_qr(uid, session)
         raise

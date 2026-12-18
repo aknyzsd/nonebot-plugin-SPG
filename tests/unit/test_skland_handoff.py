@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 from contextlib import asynccontextmanager
@@ -12,12 +13,32 @@ if TYPE_CHECKING:
 from nonebot_plugin_spg import runtime, handlers
 
 
-def test_reserve_qr_is_exclusive(monkeypatch):
+async def test_reserve_qr_is_exclusive(monkeypatch):
     monkeypatch.setattr(runtime, "_qr_sessions", {})
-    first = runtime.reserve_qr("u1")
+    monkeypatch.setattr(runtime, "_qr_locks", {})
+    first = await runtime.reserve_qr("u1")
     assert first is not None
-    assert runtime.reserve_qr("u1") is None
+    assert await runtime.reserve_qr("u1") is None
     assert runtime.qr_session("u1") is first
+
+
+async def test_cancel_qr_reports_completed_if_finished_while_waiting(monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "_qr_sessions",
+        {"u1": runtime.QrSession(uid="u1", scan_id="scan-1")},
+    )
+    monkeypatch.setattr(runtime, "_qr_locks", {})
+    lock = runtime.qr_lock("u1")
+    await lock.acquire()
+
+    async def finish_and_release():
+        runtime.drop_qr("u1")
+        lock.release()
+
+    task = asyncio.create_task(finish_and_release())
+    assert await runtime.cancel_qr("u1") == "completed"
+    await task
 
 
 @asynccontextmanager

@@ -257,13 +257,14 @@ def register_qr(uid: str, scan_id: str) -> QrSession:
     return session
 
 
-def reserve_qr(uid: str) -> QrSession | None:
+async def reserve_qr(uid: str) -> QrSession | None:
     """原子占位：已有进行中的扫码会话时返回 ``None``。"""
-    if uid in _qr_sessions:
-        return None
-    session = QrSession(uid=uid, scan_id="")
-    _qr_sessions[uid] = session
-    return session
+    async with qr_lock(uid):
+        if uid in _qr_sessions:
+            return None
+        session = QrSession(uid=uid, scan_id="")
+        _qr_sessions[uid] = session
+        return session
 
 
 def drop_qr(uid: str, session: QrSession | None = None) -> None:
@@ -274,15 +275,16 @@ def drop_qr(uid: str, session: QrSession | None = None) -> None:
     _qr_sessions.pop(uid, None)
 
 
-async def cancel_qr(uid: str) -> bool:
-    """取消扫码等待；返回是否真的取消了一次。"""
+async def cancel_qr(uid: str) -> str:
+    """取消扫码等待；返回 cancelled / completed / none。"""
+    had_session = uid in _qr_sessions
     async with qr_lock(uid):
         session = _qr_sessions.pop(uid, None)
         if session is None:
-            return False
+            return "completed" if had_session else "none"
         if session.task is not None and not session.task.done():
             session.task.cancel()
-        return True
+        return "cancelled"
 
 
 async def cancel_all_qr() -> None:

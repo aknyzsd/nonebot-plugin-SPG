@@ -247,7 +247,7 @@ class MatchService:
 
         await self.ensure_quota(uid)
         now = self.clock()
-        if not await self.store.open_pending(room.id):
+        if not await self.store.open_pending(room.id, now + self.room_ttl):
             raise SpgError("error.not_pending")
         room.status = RoomStatus.OPEN
         room.expires_at = now + self.room_ttl

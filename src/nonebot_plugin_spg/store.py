@@ -331,13 +331,19 @@ class Store:
 
         return await self._run(op)
 
-    async def open_pending(self, room_id: int) -> bool:
-        """仅当房间仍为 PENDING 时原子置为 OPEN；返回是否由本次开启。"""
+    async def open_pending(self, room_id: int, expires_at: datetime) -> bool:
+        """仅当房间仍为 PENDING 时原子置为 OPEN 并写入新过期时间。"""
 
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.execute(
-                "UPDATE room SET status = ? WHERE id = ? AND status = ?",
-                (RoomStatus.OPEN.value, room_id, RoomStatus.PENDING.value),
+                "UPDATE room SET status = ?, expires_at = ? "
+                "WHERE id = ? AND status = ?",
+                (
+                    RoomStatus.OPEN.value,
+                    _iso(expires_at),
+                    room_id,
+                    RoomStatus.PENDING.value,
+                ),
             )
             return cursor.rowcount == 1
 

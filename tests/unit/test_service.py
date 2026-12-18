@@ -131,6 +131,13 @@ def test_confirm_then_quota(env):
     assert env.run(env.service.quota_used("10001")) == 1
 
 
+def test_confirm_persists_room_ttl_expiry(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    confirmed = env.run(env.service.confirm("10001", room.id))
+    assert confirmed.expires_at == env.clock.now + env.service.room_ttl
+
+
 def test_cancel_pending_closes_unconfirmed_room(env):
     env.run(_consent(env, "10001"))
     room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
@@ -158,7 +165,7 @@ def test_open_pending_does_not_reopen_closed_room(env):
     room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
     assert env.run(env.service.cancel_pending("10001", room.id)) is True
 
-    assert env.run(env.store.open_pending(room.id)) is False
+    assert env.run(env.store.open_pending(room.id, env.clock.now)) is False
     after = env.run(env.store.get_room(room.id))
     assert after is not None
     assert after.status is RoomStatus.CLOSED
