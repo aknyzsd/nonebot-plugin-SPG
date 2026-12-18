@@ -225,7 +225,23 @@ class Store:
 
     async def _run(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         async with self._lock:
-            return await asyncio.to_thread(lambda: self._run_blocking(fn))
+            worker = asyncio.create_task(
+                asyncio.to_thread(lambda: self._run_blocking(fn))
+            )
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # 取消调用方不能提前释放锁，否则 close() 可能在 worker 收尾前关连接。
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if worker.done() and not worker.cancelled():
+                    worker.exception()
+                raise
 
     def _run_blocking(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         conn = self._db()
