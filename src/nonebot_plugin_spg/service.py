@@ -212,9 +212,8 @@ class MatchService:
         difficulty_text = (difficulty_text or "").strip() or None
         invite_text = (invite_text or "").strip() or None
 
-        if await self.store.find_active_by_code(
-            code, namespace=_identity_namespace(uid) or None
-        ):
+        # 同一邀请文案的分配必须全局唯一，避免两个适配器池各自招满同一房号。
+        if await self.store.find_active_by_code(code):
             raise SpgError("error.code_in_use", code=code)
 
         pending = await self._host_rooms(uid)

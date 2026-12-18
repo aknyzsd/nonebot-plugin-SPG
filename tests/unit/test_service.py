@@ -241,15 +241,16 @@ def test_join_rejects_other_namespace(env):
     assert code_of(error) == "error.room_not_open"
 
 
-def test_same_code_allowed_in_different_namespaces(env):
+def test_same_code_rejected_across_namespaces(env):
     env.run(_consent(env, "OneBot V11|10001", "Telegram|10002"))
-    first = env.run(
+    env.run(
         env.service.create_pending("OneBot V11|10001", "123456", 2, Difficulty.RISK)
     )
-    second = env.run(
-        env.service.create_pending("Telegram|10002", "123456", 2, Difficulty.RISK)
-    )
-    assert first.id != second.id
+    with pytest.raises(SpgError) as error:
+        env.run(
+            env.service.create_pending("Telegram|10002", "123456", 2, Difficulty.RISK)
+        )
+    assert code_of(error) == "error.code_in_use"
 
 
 def test_join_twice_rejected(env):

@@ -288,7 +288,9 @@ async def cancel_qr(uid: str) -> str:
             return "completed"
         _qr_sessions.pop(uid, None)
         if target.committed:
-            # 绑定已经提交，不再撤销；仅消费取消命令，避免落到房间取消。
+            # 绑定已经提交，不再撤销；但停掉旧任务，避免它继续发送过期的成功通知。
+            if target.task is not None and not target.task.done():
+                target.task.cancel()
             return "completed"
         if target.task is not None and not target.task.done():
             target.task.cancel()

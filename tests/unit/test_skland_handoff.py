@@ -51,6 +51,25 @@ async def test_cancel_qr_does_not_undo_committed_binding(monkeypatch):
     assert runtime.qr_session("u1") is None
 
 
+async def test_cancel_qr_committed_stops_stale_notification(monkeypatch):
+    monkeypatch.setattr(runtime, "_qr_sessions", {})
+    monkeypatch.setattr(runtime, "_qr_locks", {})
+    session = await runtime.reserve_qr("u1")
+    assert session is not None
+    session.committed = True
+
+    async def worker():
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            return
+
+    session.task = asyncio.create_task(worker())
+    assert await runtime.cancel_qr("u1") == "completed"
+    await asyncio.sleep(0)
+    assert session.task.done()
+
+
 @asynccontextmanager
 async def _client():
     yield object()
