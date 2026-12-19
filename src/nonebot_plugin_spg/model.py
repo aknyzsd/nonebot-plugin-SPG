@@ -191,6 +191,7 @@ class Member:
     uid: str
     display_name: str
     joined_at: datetime
+    origin_parent: str | None = None
 
 
 @dataclass(slots=True)

@@ -7,14 +7,16 @@ from __future__ import annotations
 
 from .model import Room, Member
 from .runtime import mask, spec
+from .group_guard import identity_label
 
 CONSENT_TEXT = (
     "首次使用需要确认：\n"
-    "· 匹配成功时，你的 QQ 号会发给同一房间的其他成员，用于互相添加好友；\n"
+    "· 匹配成功时，你的平台账号标识（QQ 号、平台 openid 等）会发给同一房间的其他成员，"
+    "用于互相添加好友；\n"
     "· 房号与联系方式只在私聊里出现，不会出现在群里；\n"
     "· 房间结束 24 小时后，联系方式会从记录中删除；\n"
     f"· 你可以随时发送「{spec.roots[0]} 删除我的数据」清空自己的报名记录。\n"
-    "回复「同意」继续，回复其他内容放弃。"
+    "按提示回复确认词继续，回复其他内容放弃。"
 )
 
 
@@ -23,11 +25,12 @@ def roster_text(room: Room, members: list[Member], host_name: str) -> str:
     lines = [
         f"房号 {room.code} · {room.difficulty_display} · "
         f"成员 {room.filled + 1}/{room.seats + 1}",
-        f"房主：{host_name}（QQ {room.host_uid}）",
+        f"房主：{host_name}（{identity_label(room.host_uid)}）",
     ]
     if members:
         lines.append(
-            "队友：" + "、".join(f"{m.display_name}（QQ {m.uid}）" for m in members)
+            "队友："
+            + "、".join(f"{m.display_name}（{identity_label(m.uid)}）" for m in members)
         )
     else:
         lines.append("队友：暂无")

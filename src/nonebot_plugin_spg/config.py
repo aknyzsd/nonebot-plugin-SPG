@@ -14,6 +14,9 @@ class Config(BaseModel):
     # 房号：官方邀请链接里是 14 位字母数字，这里放宽到 4-32 位
     spg_room_code_regex: str = r"^[0-9A-Za-z]{4,32}$"
     spg_note_max_len: int = 40
+    # 升级旧库时旧 raw uid 的来源命名空间（确认旧部署只来自单一适配器后填写，
+    # 例如 "OneBot V11"）；留空则遇到旧 raw uid 时拒绝自动认领并报错。
+    spg_legacy_namespace: str = ""
 
     # 生命周期
     spg_room_ttl_minutes: int = 30
@@ -33,7 +36,10 @@ class Config(BaseModel):
     spg_board_interval_minutes: int = 30
     # 多 bot 环境：本实例只在这些群里响应；留空表示所有群都响应。
     # 同群多 bot 时按群分配给各实例，避免重复响应。
-    spg_groups: list[int] = Field(default_factory=list)
+    # 群号可以是数字（OneBot）也可以是适配器的不透明字符串会话 id。
+    # 其他适配器的字符串需带命名空间，如 "ntchat:room-wxid"、"DoDo:channel-id"；
+    # 整数及纯数字字符串按 OneBot V11 群号处理。
+    spg_groups: list[int | str] = Field(default_factory=list)
 
     # 业务开关
     spg_lianji_open: bool = True

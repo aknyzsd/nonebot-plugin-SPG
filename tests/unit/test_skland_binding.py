@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+import hashlib
 
 import httpx
 import pytest
@@ -115,6 +116,70 @@ def test_bind_twice_rejected(benv):
     assert code_of(error) == "error.skland_bind_exists"
     # 第二次没有真的去校验
     assert benv.verifier.calls == ["cred-token"]
+
+
+def test_concurrent_bindings_do_not_overwrite(benv):
+    async def scenario():
+        await _consent(benv.service, "10001")
+        started = 0
+        barrier = asyncio.Event()
+
+        async def verifier(cred):
+            nonlocal started
+            started += 1
+            if started == 2:
+                barrier.set()
+            await barrier.wait()
+            return SklandAccount(uid=f"sk-{cred}", nickname=cred)
+
+        benv.service.skland_verify = verifier
+        return await asyncio.gather(
+            benv.service.skland_bind("10001", "cred-a"),
+            benv.service.skland_bind("10001", "cred-b"),
+            return_exceptions=True,
+        )
+
+    results = benv.run(scenario())
+    successes = [result for result in results if isinstance(result, str)]
+    failures = [result for result in results if isinstance(result, SpgError)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert failures[0].code == "error.skland_bind_exists"
+    winner = successes[0]
+    loser = "cred-b" if winner == "cred-a" else "cred-a"
+    assert (
+        benv.run(benv.store.get_binding("10001"))
+        == hashlib.sha256(f"sk-{winner}".encode()).hexdigest()
+    )
+    assert (
+        benv.run(
+            benv.store.hash_bound_by(hashlib.sha256(f"sk-{loser}".encode()).hexdigest())
+        )
+        is None
+    )
+
+
+def test_forget_during_verify_prevents_binding(benv):
+    async def scenario():
+        await _consent(benv.service, "10001")
+
+        async def verifier(cred):
+            await benv.store.forget_user("10001")
+            return SklandAccount(uid="sk-delete-race", nickname="博士")
+
+        benv.service.skland_verify = verifier
+        with pytest.raises(SpgError) as error:
+            await benv.service.skland_bind("10001", "cred-token")
+        assert error.value.code == "error.need_consent"
+        assert await benv.store.get_binding("10001") is None
+        assert (
+            await benv.store.hash_bound_by(
+                hashlib.sha256(b"sk-delete-race").hexdigest()
+            )
+            is None
+        )
+
+    benv.run(scenario())
 
 
 def test_one_skland_account_only_binds_one_qq(benv):

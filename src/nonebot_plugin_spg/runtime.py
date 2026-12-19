@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 import time
 import asyncio
+import secrets
 from datetime import datetime, timezone, timedelta
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -22,7 +23,10 @@ from .commands_spec import CommandSpec, build_spec
 
 spec: CommandSpec = build_spec(plugin_config.spg_roots, plugin_config.spg_actions)
 
-store = Store(get_plugin_data_file("spg.sqlite3"))
+store = Store(
+    get_plugin_data_file("spg.sqlite3"),
+    legacy_namespace=plugin_config.spg_legacy_namespace,
+)
 
 service = MatchService(
     store,
@@ -38,15 +42,18 @@ service = MatchService(
 
 @dataclass
 class PendingConfirm:
-    """等用户回「确认」的那一步。只放内存，重启即失效。"""
+    """等用户回「确认 <token>」的那一步。只放内存，重启即失效。"""
 
     action: str
     room_id: int
     expires_at: datetime
     uid: str
+    token: str = ""
+    generation: int = 0
 
 
 _pending: dict[str, PendingConfirm] = {}
+_confirm_in_progress: dict[str, int] = {}
 _group_state: dict[str, dict[str, object]] = {}
 
 
@@ -54,13 +61,16 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def remember_confirm(uid: str, action: str, room_id: int) -> None:
-    _pending[uid] = PendingConfirm(
+def remember_confirm(uid: str, action: str, room_id: int) -> PendingConfirm:
+    pending = PendingConfirm(
         action=action,
         room_id=room_id,
         expires_at=utcnow() + timedelta(minutes=plugin_config.spg_pending_ttl_minutes),
         uid=uid,
+        token=f"{secrets.randbelow(1_000_000):06d}",
     )
+    _pending[uid] = pending
+    return pending
 
 
 def take_confirm(uid: str) -> PendingConfirm | None:
@@ -69,6 +79,52 @@ def take_confirm(uid: str) -> PendingConfirm | None:
         return None
     if pending.expires_at <= utcnow():
         return None
+    return pending
+
+
+def take_confirm_if(
+    uid: str, action: str, room_id: int, token: str
+) -> PendingConfirm | None:
+    """仅当当前确认槽仍指向指定动作、房间与确认码时才取走它。"""
+    pending = _pending.get(uid)
+    if pending is None:
+        return None
+    if pending.expires_at <= utcnow():
+        _pending.pop(uid, None)
+        return None
+    if pending.action != action or pending.room_id != room_id or pending.token != token:
+        return None
+    return _pending.pop(uid, None)
+
+
+def mark_confirm_in_progress(uid: str) -> None:
+    _confirm_in_progress[uid] = _confirm_in_progress.get(uid, 0) + 1
+
+
+def clear_confirm_in_progress(uid: str) -> None:
+    remaining = _confirm_in_progress.get(uid, 0) - 1
+    if remaining > 0:
+        _confirm_in_progress[uid] = remaining
+    else:
+        _confirm_in_progress.pop(uid, None)
+
+
+def confirm_in_progress(uid: str) -> bool:
+    return _confirm_in_progress.get(uid, 0) > 0
+
+
+def bump_confirm_generation(
+    uid: str, action: str, room_id: int, token: str
+) -> PendingConfirm | None:
+    """提示成功重发后递增代次，让更早的发送失败清理不再撤销房间。"""
+    pending = _pending.get(uid)
+    if pending is None:
+        return None
+    if pending.expires_at <= utcnow():
+        return None
+    if pending.action != action or pending.room_id != room_id or pending.token != token:
+        return None
+    pending.generation += 1
     return pending
 
 
@@ -121,18 +177,24 @@ def _normalize_plaintext(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text.strip())
 
 
-def claim_message(event, bot_id: str) -> bool:
+def claim_message(event, bot_id: str, group_key: str | None = None) -> bool:
     """群消息抢占去重：返回 True 表示允许本 bot 账号处理。
 
-    私聊不会跨账号重复投递，恒放行。bot_id 从 ``bot.self_id`` 传入，
-    不读 event.self_id——OneBot v12 等适配器的事件没有该字段。
+    私聊不会跨账号重复投递，恒放行。``group_key`` 是 ``session_scope`` 识别出的
+    带命名空间会话键（传空串表示私聊，不做去重）；不传时回退到旧的
+    ``event.group_id``（兼容直接调用）。bot_id 从 ``bot.self_id`` 传入，不读
+    event.self_id——OneBot v12 等适配器的事件没有该字段。
     被拒绝的尝试不刷新签名的 LRU 位置，避免高频被拒消息挤掉有效条目。
     """
-    group_id = getattr(event, "group_id", None)
-    if group_id is None:
+    if group_key is None:
+        group_id = getattr(event, "group_id", None)
+        if group_id is None:
+            return True
+        group_key = str(group_id)
+    elif not group_key:
         return True
     key = (
-        str(group_id),
+        group_key,
         event.get_user_id(),
         _normalize_plaintext(event.get_plaintext()),
     )
@@ -191,9 +253,21 @@ class QrSession:
     uid: str
     scan_id: str
     task: asyncio.Task[None] | None = None
+    committed: bool = False
+    cancelled: bool = False
+    aborted: bool = False
 
 
 _qr_sessions: dict[str, QrSession] = {}
+_qr_locks: dict[str, asyncio.Lock] = {}
+
+
+def qr_lock(uid: str) -> asyncio.Lock:
+    lock = _qr_locks.get(uid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _qr_locks[uid] = lock
+    return lock
 
 
 def qr_session(uid: str) -> QrSession | None:
@@ -206,6 +280,16 @@ def register_qr(uid: str, scan_id: str) -> QrSession:
     return session
 
 
+async def reserve_qr(uid: str) -> QrSession | None:
+    """原子占位：已有进行中的扫码会话时返回 ``None``。"""
+    async with qr_lock(uid):
+        if uid in _qr_sessions:
+            return None
+        session = QrSession(uid=uid, scan_id="")
+        _qr_sessions[uid] = session
+        return session
+
+
 def drop_qr(uid: str, session: QrSession | None = None) -> None:
     """结束扫码会话；传入 session 时只清理自己注册的那一次，
     避免旧任务的 finally 误删用户重新发起的新会话。"""
@@ -214,16 +298,36 @@ def drop_qr(uid: str, session: QrSession | None = None) -> None:
     _qr_sessions.pop(uid, None)
 
 
-def cancel_qr(uid: str) -> bool:
-    """取消扫码等待；返回是否真的取消了一次。"""
-    session = _qr_sessions.pop(uid, None)
-    if session is None:
-        return False
-    if session.task is not None and not session.task.done():
-        session.task.cancel()
-    return True
+async def cancel_qr(uid: str) -> str:
+    """取消扫码等待；返回 cancelled / completed / none。"""
+    target = _qr_sessions.get(uid)
+    if target is None:
+        return "none"
+    target.cancelled = True
+    async with qr_lock(uid):
+        current = _qr_sessions.get(uid)
+        if current is not target:
+            # 等待期间目标会话已完成；新会话属于另一个请求，不能误删。
+            if target.committed:
+                return "completed"
+            if target.aborted and target.cancelled:
+                return "cancelled"
+            return "completed"
+        _qr_sessions.pop(uid, None)
+        if target.committed:
+            # 绑定已经提交，不再撤销；但停掉旧任务，避免它继续发送过期的成功通知。
+            if target.task is not None and not target.task.done():
+                target.task.cancel()
+            return "completed"
+        if target.task is not None and not target.task.done():
+            target.task.cancel()
+        return "cancelled"
 
 
 def cancel_all_qr() -> None:
-    for uid in list(_qr_sessions):
-        cancel_qr(uid)
+    """关闭时先同步撤掉全部会话占位，再取消任务，避免逐个等待锁/发送。"""
+    sessions = list(_qr_sessions.values())
+    _qr_sessions.clear()
+    for session in sessions:
+        if session.task is not None and not session.task.done():
+            session.task.cancel()

@@ -25,7 +25,7 @@ from .model import (
 from .store import Store
 from .skland import SklandError, SklandAccount
 
-CONSENT_VERSION = "2026-11-10"
+CONSENT_VERSION = "2026-12-18"
 QUOTA_LIMIT = 3
 QUOTA_WINDOW = timedelta(hours=1)
 CANCEL_REFUND_WINDOW = timedelta(minutes=10)
@@ -44,6 +44,10 @@ _TIER_ORDER: tuple[Difficulty, ...] = (
 
 _HOST_PENDING_LIMIT = 1
 _HOST_ACTIVE_LIMIT = 1
+
+
+def _identity_namespace(uid: str) -> str:
+    return uid.partition("|")[0] if "|" in uid else ""
 
 
 def _utcnow() -> datetime:
@@ -110,6 +114,20 @@ class MatchService:
         if not await self.has_consent(uid):
             raise SpgError("error.need_consent")
 
+    async def reconcile_consent_version(self) -> int:
+        """启动时关闭旧同意版本的活跃房，避免旧参与者未续同意却被加入房间。"""
+        return await self.store.close_stale_consent_rooms(CONSENT_VERSION)
+
+    async def _room_consent_current(self, room: Room) -> bool:
+        if room.consent_version != CONSENT_VERSION:
+            return False
+        if await self.store.get_consent(room.host_uid) != CONSENT_VERSION:
+            return False
+        for member in await self.store.members(room.id):
+            if await self.store.get_consent(member.uid) != CONSENT_VERSION:
+                return False
+        return True
+
     # ------------------------------------------------------------ 配额
 
     def quota_since(self) -> datetime:
@@ -142,8 +160,8 @@ class MatchService:
 
     # ------------------------------------------------------------ 森空岛绑定
 
-    async def skland_bind(self, uid: str, cred: str) -> str:
-        """校验 cred 并绑定森空岛，返回账号昵称（哈希入库，凭据即弃）。"""
+    async def prepare_skland_binding(self, uid: str, cred: str) -> tuple[str, str]:
+        """校验 cred 与绑定前置，返回 (account_hash, nickname)，暂不写入。"""
         await self.require_consent(uid)
         if await self.is_skland_bound(uid):
             raise SpgError("error.skland_bind_exists")
@@ -159,13 +177,41 @@ class MatchService:
         taken_by = await self.store.hash_bound_by(account_hash)
         if taken_by is not None and taken_by != uid:
             raise SpgError("error.skland_account_taken")
+        return account_hash, account.nickname
 
+    async def commit_skland_binding(
+        self,
+        uid: str,
+        account_hash: str,
+        *,
+        should_commit: Callable[[], bool] | None = None,
+    ) -> bool:
+        """按同意版本条件写入绑定；并发/删除时以存储结果为准。"""
         try:
-            await self.store.set_binding(uid, account_hash, self.clock())
+            outcome = await self.store.add_binding(
+                uid,
+                account_hash,
+                self.clock(),
+                consent_version=CONSENT_VERSION,
+                should_commit=should_commit,
+            )
         except sqlite3.IntegrityError as error:
             # account_hash UNIQUE：并发绑定同一森空岛账号时兜底。
             raise SpgError("error.skland_account_taken") from error
-        return account.nickname
+        if outcome == "cancelled":
+            return False
+        if outcome == "need_consent":
+            raise SpgError("error.need_consent")
+        if outcome != "ok":
+            # 并发绑定不同账号时，先写者生效；后到者不能覆盖已绑定的 uid。
+            raise SpgError("error.skland_bind_exists")
+        return True
+
+    async def skland_bind(self, uid: str, cred: str) -> str:
+        """校验 cred 并绑定森空岛，返回账号昵称（哈希入库，凭据即弃）。"""
+        account_hash, nickname = await self.prepare_skland_binding(uid, cred)
+        await self.commit_skland_binding(uid, account_hash)
+        return nickname
 
     async def skland_unbind(self, uid: str) -> None:
         if not await self.store.delete_binding(uid):
@@ -193,15 +239,6 @@ class MatchService:
         difficulty_text = (difficulty_text or "").strip() or None
         invite_text = (invite_text or "").strip() or None
 
-        if await self.store.find_active_by_code(code):
-            raise SpgError("error.code_in_use", code=code)
-
-        pending = await self._host_rooms(uid)
-        if any(room.status is RoomStatus.PENDING for room in pending):
-            raise SpgError("error.pending_exists")
-        if any(room.status in (RoomStatus.OPEN, RoomStatus.FULL) for room in pending):
-            raise SpgError("error.room_exists")
-
         now = self.clock()
         room = Room(
             id=0,
@@ -219,7 +256,16 @@ class MatchService:
             difficulty_text=difficulty_text,
             invite_text=invite_text,
         )
-        room.id = await self.store.add_room(room)
+        outcome, room_id = await self.store.try_add_room(room)
+        if outcome == "code_in_use":
+            raise SpgError("error.code_in_use", code=code)
+        if outcome == "pending_exists":
+            raise SpgError("error.pending_exists")
+        if outcome == "room_exists":
+            raise SpgError("error.room_exists")
+        if room_id is None:  # pragma: no cover - ok 一定返回 id
+            raise RuntimeError("新建房间未返回 id")
+        room.id = room_id
         return room
 
     async def confirm(self, uid: str, room_id: int) -> Room:
@@ -227,15 +273,25 @@ class MatchService:
         room = await self._require_room(room_id)
         if room.host_uid != uid:
             raise SpgError("error.not_host")
-        if room.status is not RoomStatus.PENDING:
+        if room.status is not RoomStatus.PENDING or room.expires_at <= self.clock():
             raise SpgError("error.not_pending")
 
         await self.ensure_quota(uid)
         now = self.clock()
+        outcome = await self.store.open_pending_and_charge(
+            room.id,
+            now + self.room_ttl,
+            now,
+            uid,
+            _QUOTA_KIND_OPEN,
+            CONSENT_VERSION,
+        )
+        if outcome == "need_consent":
+            raise SpgError("error.need_consent")
+        if outcome != "ok":
+            raise SpgError("error.not_pending")
         room.status = RoomStatus.OPEN
         room.expires_at = now + self.room_ttl
-        await self.store.set_status(room.id, RoomStatus.OPEN)
-        await self.store.add_quota(uid, _QUOTA_KIND_OPEN, room.id, now)
         return await self._require_room(room.id)
 
     async def close(self, uid: str, room_id: int, *, force: bool = False) -> Room:
@@ -257,14 +313,33 @@ class MatchService:
 
         return await self._require_room(room.id)
 
+    async def cancel_pending(self, uid: str, room_id: int) -> bool:
+        """把仍为 PENDING 的房间原子关闭；已被确认或已结束则返回 False。"""
+        room = await self._require_room(room_id)
+        if room.host_uid != uid:
+            raise SpgError("error.not_host")
+        return await self.store.close_pending(room_id)
+
     # ------------------------------------------------------------ 报名
 
-    async def join(self, uid: str, room_id: int, display_name: str) -> Room:
+    async def join(
+        self,
+        uid: str,
+        room_id: int,
+        display_name: str,
+        *,
+        origin_parent: str | None = None,
+    ) -> Room:
         await self.require_consent(uid)
         room = await self._require_room(room_id)
+        if _identity_namespace(room.host_uid) != _identity_namespace(uid):
+            raise SpgError("error.room_not_open", status=room.status.value)
         if room.host_uid == uid:
             raise SpgError("error.join_own")
         if room.status is not RoomStatus.OPEN:
+            raise SpgError("error.room_not_open", status=room.status.value)
+        if not await self._room_consent_current(room):
+            await self.store.set_status(room.id, RoomStatus.CLOSED)
             raise SpgError("error.room_not_open", status=room.status.value)
         if room.seats == 0:
             raise SpgError("error.no_seat")
@@ -283,6 +358,7 @@ class MatchService:
                 uid=uid,
                 display_name=display_name,
                 joined_at=self.clock(),
+                origin_parent=origin_parent,
             )
         )
         await self.store.add_quota(uid, _QUOTA_KIND_JOIN, room.id, self.clock())
@@ -366,12 +442,18 @@ class MatchService:
     async def _first_open_room(
         self, uid: str, difficulty: Difficulty | None
     ) -> Room | None:
-        rooms = await self.store.list_open(difficulty, limit=50)
+        rooms = await self.store.list_open(
+            difficulty, limit=50, namespace=_identity_namespace(uid) or None
+        )
         for room in rooms:
+            if _identity_namespace(room.host_uid) != _identity_namespace(uid):
+                continue
             if room.host_uid == uid or room.remaining <= 0:
                 continue
             members = await self.store.members(room.id)
             if any(member.uid == uid for member in members):
+                continue
+            if not await self._room_consent_current(room):
                 continue
             return room
         return None
@@ -379,9 +461,13 @@ class MatchService:
     # ------------------------------------------------------------ 查询
 
     async def list_open(
-        self, difficulty: Difficulty | None = None, limit: int = 5
+        self,
+        difficulty: Difficulty | None = None,
+        limit: int = 5,
+        *,
+        namespace: str | None = None,
     ) -> list[Room]:
-        return await self.store.list_open(difficulty, limit)
+        return await self.store.list_open(difficulty, limit, namespace=namespace)
 
     async def status(self, uid: str) -> UserStatus:
         hosted = await self._host_rooms(uid)
