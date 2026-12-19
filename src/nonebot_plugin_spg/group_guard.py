@@ -189,7 +189,7 @@ def group_whitelist_entry(value: int | str) -> str:
     text = str(value).strip()
     if isinstance(value, int):
         return f"{SupportAdapter.onebot11.value}:{text}"
-    if text.isdigit():
+    if text.isascii() and text.isdigit():
         return f"{SupportAdapter.onebot11.value}:{int(text)}"
     return text
 

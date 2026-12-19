@@ -114,6 +114,20 @@ class MatchService:
         if not await self.has_consent(uid):
             raise SpgError("error.need_consent")
 
+    async def reconcile_consent_version(self) -> int:
+        """启动时关闭旧同意版本的活跃房，避免旧参与者未续同意却被加入房间。"""
+        return await self.store.close_stale_consent_rooms(CONSENT_VERSION)
+
+    async def _room_consent_current(self, room: Room) -> bool:
+        if room.consent_version != CONSENT_VERSION:
+            return False
+        if await self.store.get_consent(room.host_uid) != CONSENT_VERSION:
+            return False
+        for member in await self.store.members(room.id):
+            if await self.store.get_consent(member.uid) != CONSENT_VERSION:
+                return False
+        return True
+
     # ------------------------------------------------------------ 配额
 
     def quota_since(self) -> datetime:
@@ -324,6 +338,9 @@ class MatchService:
             raise SpgError("error.join_own")
         if room.status is not RoomStatus.OPEN:
             raise SpgError("error.room_not_open", status=room.status.value)
+        if not await self._room_consent_current(room):
+            await self.store.set_status(room.id, RoomStatus.CLOSED)
+            raise SpgError("error.room_not_open", status=room.status.value)
         if room.seats == 0:
             raise SpgError("error.no_seat")
 
@@ -435,6 +452,8 @@ class MatchService:
                 continue
             members = await self.store.members(room.id)
             if any(member.uid == uid for member in members):
+                continue
+            if not await self._room_consent_current(room):
                 continue
             return room
         return None

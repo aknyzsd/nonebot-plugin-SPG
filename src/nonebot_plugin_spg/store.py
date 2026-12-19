@@ -442,6 +442,25 @@ class Store:
 
         await self._run(op)
 
+    async def close_stale_consent_rooms(self, consent_version: str) -> int:
+        """关闭所有仍活跃但同意版本已过期的房间；返回关闭数量。"""
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.execute(
+                "UPDATE room SET status = ? WHERE status IN (?, ?, ?) "
+                "AND consent_version <> ?",
+                (
+                    RoomStatus.CLOSED.value,
+                    RoomStatus.PENDING.value,
+                    RoomStatus.OPEN.value,
+                    RoomStatus.FULL.value,
+                    consent_version,
+                ),
+            )
+            return cursor.rowcount
+
+        return await self._run(op)
+
     async def close_pending(self, room_id: int) -> bool:
         """仅当房间仍为 PENDING 时原子置为 CLOSED；返回是否由本次关闭。"""
 

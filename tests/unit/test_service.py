@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 from helpers import Clock
 from helpers import open_room as _open_room
 
 from nonebot_plugin_spg.model import (
+    Room,
     SpgError,
     Difficulty,
     RoomStatus,
@@ -279,6 +281,54 @@ def test_list_open_filters_namespace(env):
 
     opens = env.run(env.service.list_open(namespace="OneBot V11"))
     assert [room.id for room in opens] == [onebot.id]
+
+
+def test_stale_consent_room_not_joinable_and_reconciled(env):
+    env.run(_consent(env, "10001", "10002"))
+    now = env.clock.now
+    stale_id = env.run(
+        env.store.add_room(
+            Room(
+                id=0,
+                code="9999",
+                difficulty=Difficulty.RISK,
+                seats=2,
+                filled=0,
+                host_uid="10001",
+                status=RoomStatus.OPEN,
+                created_at=now,
+                expires_at=now + timedelta(minutes=30),
+                consent_version="old",
+            )
+        )
+    )
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.join("10002", stale_id, "x"))
+    assert code_of(error) == "error.room_not_open"
+    after = env.run(env.store.get_room(stale_id))
+    assert after is not None
+    assert after.status is RoomStatus.CLOSED
+
+    stale_pending = env.run(
+        env.store.add_room(
+            Room(
+                id=0,
+                code="old1",
+                difficulty=Difficulty.RISK,
+                seats=2,
+                filled=0,
+                host_uid="10001",
+                status=RoomStatus.PENDING,
+                created_at=now,
+                expires_at=now + timedelta(minutes=5),
+                consent_version="old",
+            )
+        )
+    )
+    assert env.run(env.service.reconcile_consent_version()) == 1
+    pending_after = env.run(env.store.get_room(stale_pending))
+    assert pending_after is not None
+    assert pending_after.status is RoomStatus.CLOSED
 
 
 def test_join_twice_rejected(env):

@@ -24,6 +24,7 @@ def _parsed(text: str):
 def test_invalid_dm_command_args_are_not_recalled():
     assert handlers._is_high_confidence_dm(_parsed("卫戍 报名")) is False
     assert handlers._is_high_confidence_dm(_parsed("卫戍 报名 abc")) is False
+    assert handlers._is_high_confidence_dm(_parsed("卫戍 报名 ²")) is False
     assert handlers._is_high_confidence_dm(_parsed("卫戍 报名 abcd")) is True
     assert handlers._is_high_confidence_dm(_parsed("卫戍 匹配 xx")) is False
     assert handlers._is_high_confidence_dm(_parsed("卫戍 匹配 n1")) is True

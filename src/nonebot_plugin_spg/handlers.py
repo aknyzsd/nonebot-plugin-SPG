@@ -223,7 +223,7 @@ def _is_invite(event: Event) -> bool:
 
 
 def _valid_room_ref(raw: str) -> bool:
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         return True
     try:
         service.validate_code(raw)
@@ -523,22 +523,42 @@ async def _handle_invite(bot: Bot, event: Event) -> None:
     if not plugin_config.spg_lianji_open:
         await invite.finish(ERROR_TEXT["error.lianji_closed"])
 
+    namespace = split_identity(uid)[0]
     existing = await service.store.find_active_by_code(
-        parsed.code, namespace=split_identity(uid)[0] or None
+        parsed.code, namespace=namespace or None
     )
+    foreign_conflict = False
 
     # 不带空位：分不清是房主漏填还是队友转贴（留给森空岛校验），先按现状处理。
     if parsed.seats is None:
+        if existing is None:
+            # 房号分配是全局保留的；跨适配器重复也必须停止旧房分发，但不泄露房内信息。
+            existing = await service.store.find_active_by_code(parsed.code)
+            foreign_conflict = (
+                existing is not None
+                and split_identity(existing.host_uid)[0] != namespace
+            )
         if existing is not None:
             # 同一邀请已有活跃房间：按错误处理。待确认/可报名的房间移出池；
             # 已满员的房间已经没有池可移，只警告，避免拆散已交换联系方式的队伍。
             evicted = existing.status in (RoomStatus.PENDING, RoomStatus.OPEN)
             if evicted:
                 await _evict_room(existing)
+            if foreign_conflict:
+                detail = (
+                    "⚠️ 这条邀请链接已在其他平台登记，已停止该房间分发；"
+                    "请房主重新发起邀请。"
+                    if evicted
+                    else "这条邀请链接已在其他平台登记使用中，本次重复提交已忽略。"
+                )
+            elif evicted:
                 detail = _invite_conflict_text(existing)
             else:
                 detail = _invite_duplicate_text(existing, uid)
             if in_group:
+                if foreign_conflict:
+                    await invite.finish(detail)
+                    return
                 await send_private(
                     bot, uid, detail, parent_id=event_parent_id(event, bot)
                 )
@@ -823,6 +843,12 @@ async def _forget(
     group_key: str,
 ) -> str:
     await cancel_qr(uid)
+    status = await service.status(uid)
+    for room in status.hosted:
+        try:
+            await service.close(uid, room.id, force=True)
+        except SpgError as error:
+            logger.info(f"spg: {error.code} uid={mask(uid)}")
     await service.store.forget_user(uid)
     return "已删除你的报名记录与同意状态。"
 
@@ -1056,7 +1082,7 @@ def _nickname(event: Event) -> str:
 
 
 async def _resolve_room(raw: str, namespace: str | None = None) -> Room | None:
-    if raw.isdigit():
+    if raw.isascii() and raw.isdigit():
         room = await service.store.get_room(int(raw))
         if (
             room is not None
