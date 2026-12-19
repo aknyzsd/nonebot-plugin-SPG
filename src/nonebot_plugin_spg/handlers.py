@@ -51,7 +51,10 @@ from .runtime import (
     remember_confirm,
     board_cooldown_ok,
     set_group_enabled,
+    confirm_in_progress,
     bump_confirm_generation,
+    mark_confirm_in_progress,
+    clear_confirm_in_progress,
 )
 from .qrrender import render_qr_png
 from .group_guard import (
@@ -312,6 +315,7 @@ async def _reissue_open_prompt(
             or current_room.status is not RoomStatus.PENDING
             or current_room.host_uid != uid
             or current_room.expires_at <= utcnow()
+            or confirm_in_progress(uid)
         ):
             return
         pending = peek_confirm(uid)
@@ -448,6 +452,16 @@ async def _handle_confirm(bot: Bot, event: Event, state: T_State) -> None:
     pending = take_confirm_if(uid, saved.action, saved.room_id, saved.token)
     if pending is None:  # pragma: no cover - 规则已过滤
         return
+    mark_confirm_in_progress(uid)
+    try:
+        await _finish_confirm(bot, event, uid, pending)
+    finally:
+        clear_confirm_in_progress(uid)
+
+
+async def _finish_confirm(
+    bot: Bot, event: Event, uid: str, pending: PendingConfirm
+) -> None:
 
     if pending.action == "consent":
         await service.agree(uid)
@@ -683,17 +697,18 @@ async def _cancel(
         if pending.action == "open" and pending.room_id:
             await service.close(uid, pending.room_id)
         return "已取消。"
-    qr_result = await cancel_qr(uid)
-    if qr_result == "cancelled":
-        return "已取消扫码登录。"
-    if qr_result == "completed":
-        return "扫码登录已结束，无法取消。"
     if parsed.args:
+        # 带明确房号的取消优先退出房间，不被进行中的扫码登录抢占。
         room = await _resolve_room(parsed.args[0], split_identity(uid)[0] or None)
         if room is None:
             raise SpgError("error.room_missing")
         await service.leave(uid, room.id)
         return "已退出房间。"
+    qr_result = await cancel_qr(uid)
+    if qr_result == "cancelled":
+        return "已取消扫码登录。"
+    if qr_result == "completed":
+        return "扫码登录已结束，无法取消。"
     status = await service.status(uid)
     if status.hosted:
         room = status.hosted[0]
@@ -951,7 +966,12 @@ async def _qr_bind_flow(
         async with qr_lock(uid):
             if qr_session(uid) is not session:
                 return
-            await service.commit_skland_binding(uid, account_hash)
+            committed = await service.commit_skland_binding(
+                uid, account_hash, should_commit=lambda: not session.cancelled
+            )
+            if not committed:
+                session.aborted = True
+                return
             session.committed = True
         limit = await service.quota_limit_for(uid)
         await send_private(

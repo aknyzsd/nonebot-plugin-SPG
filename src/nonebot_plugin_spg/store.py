@@ -177,6 +177,37 @@ def _room_from_row(row: sqlite3.Row) -> Room:
     )
 
 
+def _insert_room(conn: sqlite3.Connection, room: Room) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO room (
+            code, difficulty, difficulty_text, invite_text,
+            seats, filled, host_uid, status, created_at, expires_at,
+            note, origin_group, consent_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            room.code,
+            room.difficulty.value,
+            room.difficulty_text,
+            room.invite_text,
+            room.seats,
+            room.filled,
+            room.host_uid,
+            room.status.value,
+            _iso(room.created_at),
+            _iso(room.expires_at),
+            room.note,
+            room.origin_group,
+            room.consent_version,
+        ),
+    )
+    rowid = cursor.lastrowid
+    if rowid is None:  # pragma: no cover - INSERT 成功时 sqlite 一定给 id
+        raise RuntimeError("sqlite 未返回 lastrowid")
+    return int(rowid)
+
+
 class Store:
     def __init__(self, path: str | Path) -> None:
         self._path = str(path)
@@ -257,34 +288,37 @@ class Store:
 
     async def add_room(self, room: Room) -> int:
         def op(conn: sqlite3.Connection) -> int:
-            cursor = conn.execute(
-                """
-                INSERT INTO room (
-                    code, difficulty, difficulty_text, invite_text,
-                    seats, filled, host_uid, status, created_at, expires_at,
-                    note, origin_group, consent_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    room.code,
-                    room.difficulty.value,
-                    room.difficulty_text,
-                    room.invite_text,
-                    room.seats,
-                    room.filled,
-                    room.host_uid,
-                    room.status.value,
-                    _iso(room.created_at),
-                    _iso(room.expires_at),
-                    room.note,
-                    room.origin_group,
-                    room.consent_version,
-                ),
-            )
-            rowid = cursor.lastrowid
-            if rowid is None:  # pragma: no cover - INSERT 成功时 sqlite 一定给 id
-                raise RuntimeError("sqlite 未返回 lastrowid")
-            return int(rowid)
+            return _insert_room(conn, room)
+
+        return await self._run(op)
+
+    async def try_add_room(self, room: Room) -> tuple[str, int | None]:
+        """在同一事务里检查活跃码/房主占用并插入；返回 (状态, 新房 id)。"""
+        active = (
+            RoomStatus.PENDING.value,
+            RoomStatus.OPEN.value,
+            RoomStatus.FULL.value,
+        )
+
+        def op(conn: sqlite3.Connection) -> tuple[str, int | None]:
+            placeholders = ",".join("?" for _ in active)
+            row = conn.execute(
+                f"SELECT id FROM room WHERE code COLLATE NOCASE = ? "
+                f"AND status IN ({placeholders}) LIMIT 1",
+                (room.code, *active),
+            ).fetchone()
+            if row is not None:
+                return "code_in_use", None
+            rows = conn.execute(
+                "SELECT status FROM room WHERE host_uid = ? AND status IN (?, ?, ?)",
+                (room.host_uid, *active),
+            ).fetchall()
+            statuses = {row["status"] for row in rows}
+            if RoomStatus.PENDING.value in statuses:
+                return "pending_exists", None
+            if statuses & {RoomStatus.OPEN.value, RoomStatus.FULL.value}:
+                return "room_exists", None
+            return "ok", _insert_room(conn, room)
 
         return await self._run(op)
 
@@ -657,16 +691,26 @@ class Store:
         await self._run(op)
 
     async def add_binding(
-        self, uid: str, account_hash: str, at: datetime, *, consent_version: str
+        self,
+        uid: str,
+        account_hash: str,
+        at: datetime,
+        *,
+        consent_version: str,
+        should_commit: Callable[[], bool] | None = None,
     ) -> str:
-        """在 uid 仍有指定版本同意且未绑定时写入；返回 ok/bound/need_consent。"""
+        """同意版本有效、未绑定且未取消时写入；返回 ok/bound/need_consent/cancelled。"""
 
         def op(conn: sqlite3.Connection) -> str:
+            if should_commit is not None and not should_commit():
+                return "cancelled"
             row = conn.execute(
                 "SELECT version FROM consent WHERE uid = ?", (uid,)
             ).fetchone()
             if row is None or row["version"] != consent_version:
                 return "need_consent"
+            if should_commit is not None and not should_commit():
+                return "cancelled"
             cursor = conn.execute(
                 "INSERT INTO skland_bind (uid, account_hash, bound_at) "
                 "VALUES (?, ?, ?) ON CONFLICT(uid) DO NOTHING",

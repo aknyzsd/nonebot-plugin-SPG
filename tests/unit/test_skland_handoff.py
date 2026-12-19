@@ -89,8 +89,8 @@ async def test_qr_flow_preserves_parent_for_notifications(monkeypatch):
     async def fake_prepare(uid, cred):
         return "account-hash", "nick"
 
-    async def fake_commit(uid, account_hash):
-        return None
+    async def fake_commit(uid, account_hash, *, should_commit=None):
+        return True
 
     async def fake_limit(uid):
         return 6

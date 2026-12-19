@@ -165,20 +165,33 @@ class MatchService:
             raise SpgError("error.skland_account_taken")
         return account_hash, account.nickname
 
-    async def commit_skland_binding(self, uid: str, account_hash: str) -> None:
+    async def commit_skland_binding(
+        self,
+        uid: str,
+        account_hash: str,
+        *,
+        should_commit: Callable[[], bool] | None = None,
+    ) -> bool:
         """按同意版本条件写入绑定；并发/删除时以存储结果为准。"""
         try:
             outcome = await self.store.add_binding(
-                uid, account_hash, self.clock(), consent_version=CONSENT_VERSION
+                uid,
+                account_hash,
+                self.clock(),
+                consent_version=CONSENT_VERSION,
+                should_commit=should_commit,
             )
         except sqlite3.IntegrityError as error:
             # account_hash UNIQUE：并发绑定同一森空岛账号时兜底。
             raise SpgError("error.skland_account_taken") from error
+        if outcome == "cancelled":
+            return False
         if outcome == "need_consent":
             raise SpgError("error.need_consent")
         if outcome != "ok":
             # 并发绑定不同账号时，先写者生效；后到者不能覆盖已绑定的 uid。
             raise SpgError("error.skland_bind_exists")
+        return True
 
     async def skland_bind(self, uid: str, cred: str) -> str:
         """校验 cred 并绑定森空岛，返回账号昵称（哈希入库，凭据即弃）。"""
@@ -212,16 +225,6 @@ class MatchService:
         difficulty_text = (difficulty_text or "").strip() or None
         invite_text = (invite_text or "").strip() or None
 
-        # 同一邀请文案的分配必须全局唯一，避免两个适配器池各自招满同一房号。
-        if await self.store.find_active_by_code(code):
-            raise SpgError("error.code_in_use", code=code)
-
-        pending = await self._host_rooms(uid)
-        if any(room.status is RoomStatus.PENDING for room in pending):
-            raise SpgError("error.pending_exists")
-        if any(room.status in (RoomStatus.OPEN, RoomStatus.FULL) for room in pending):
-            raise SpgError("error.room_exists")
-
         now = self.clock()
         room = Room(
             id=0,
@@ -239,7 +242,16 @@ class MatchService:
             difficulty_text=difficulty_text,
             invite_text=invite_text,
         )
-        room.id = await self.store.add_room(room)
+        outcome, room_id = await self.store.try_add_room(room)
+        if outcome == "code_in_use":
+            raise SpgError("error.code_in_use", code=code)
+        if outcome == "pending_exists":
+            raise SpgError("error.pending_exists")
+        if outcome == "room_exists":
+            raise SpgError("error.room_exists")
+        if room_id is None:  # pragma: no cover - ok 一定返回 id
+            raise RuntimeError("新建房间未返回 id")
+        room.id = room_id
         return room
 
     async def confirm(self, uid: str, room_id: int) -> Room:

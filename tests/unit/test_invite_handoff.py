@@ -292,3 +292,52 @@ async def test_reissue_open_prompt_bumps_generation(monkeypatch):
     assert current.generation == 1
     assert f"确认 {pending.token}" in sent[0]
     assert finished == [""]
+
+
+async def test_reissue_open_prompt_skips_while_confirm_in_progress(monkeypatch):
+    from nonebot_plugin_spg import runtime
+
+    monkeypatch.setattr(runtime, "_pending", {})
+    monkeypatch.setattr(runtime, "_confirm_in_progress", {"u1"})
+    monkeypatch.setattr(handlers, "_invite_locks", {})
+    pending = runtime.remember_confirm("u1", "open", 7)
+    now = datetime.now(timezone.utc)
+    room = Room(
+        id=7,
+        code="f46hhhd4hde3lf",
+        difficulty=Difficulty.RISK,
+        seats=2,
+        filled=0,
+        host_uid="u1",
+        status=RoomStatus.PENDING,
+        created_at=now,
+        expires_at=now + timedelta(minutes=5),
+    )
+    finished: list[str] = []
+
+    async def fake_finish(text: str = "") -> None:
+        finished.append(text)
+        raise FinishedException()
+
+    class _Store:
+        async def get_room(self, room_id: int):
+            return room
+
+    monkeypatch.setattr(handlers, "service", SimpleNamespace(store=_Store()))
+    monkeypatch.setattr(
+        handlers,
+        "invite",
+        SimpleNamespace(send=lambda text: finished.append(text), finish=fake_finish),
+    )
+    monkeypatch.setattr(handlers, "event_parent_id", lambda event, bot=None: None)
+    await handlers._reissue_open_prompt(
+        cast("Bot", object()),
+        cast("Event", SimpleNamespace()),
+        "u1",
+        room,
+        in_group=False,
+    )
+
+    assert runtime.peek_confirm("u1") is pending
+    assert pending.generation == 0
+    assert finished == []

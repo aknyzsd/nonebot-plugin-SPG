@@ -50,6 +50,7 @@ class PendingConfirm:
 
 
 _pending: dict[str, PendingConfirm] = {}
+_confirm_in_progress: set[str] = set()
 _group_state: dict[str, dict[str, object]] = {}
 
 
@@ -91,6 +92,18 @@ def take_confirm_if(
     if pending.action != action or pending.room_id != room_id or pending.token != token:
         return None
     return _pending.pop(uid, None)
+
+
+def mark_confirm_in_progress(uid: str) -> None:
+    _confirm_in_progress.add(uid)
+
+
+def clear_confirm_in_progress(uid: str) -> None:
+    _confirm_in_progress.discard(uid)
+
+
+def confirm_in_progress(uid: str) -> bool:
+    return uid in _confirm_in_progress
 
 
 def bump_confirm_generation(
@@ -234,6 +247,8 @@ class QrSession:
     scan_id: str
     task: asyncio.Task[None] | None = None
     committed: bool = False
+    cancelled: bool = False
+    aborted: bool = False
 
 
 _qr_sessions: dict[str, QrSession] = {}
@@ -281,10 +296,15 @@ async def cancel_qr(uid: str) -> str:
     target = _qr_sessions.get(uid)
     if target is None:
         return "none"
+    target.cancelled = True
     async with qr_lock(uid):
         current = _qr_sessions.get(uid)
         if current is not target:
             # 等待期间目标会话已完成；新会话属于另一个请求，不能误删。
+            if target.committed:
+                return "completed"
+            if target.aborted and target.cancelled:
+                return "cancelled"
             return "completed"
         _qr_sessions.pop(uid, None)
         if target.committed:
