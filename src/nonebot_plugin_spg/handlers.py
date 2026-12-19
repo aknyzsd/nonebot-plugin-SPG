@@ -466,6 +466,11 @@ async def _finish_confirm(
     if pending.action == "consent":
         await service.agree(uid)
         await confirm.finish("已记录。请重新发送刚才的命令。")
+    if pending.action == "consent_retry":
+        await service.agree(uid)
+        await confirm.finish(
+            "已记录。请重新粘贴邀请或重新发送匹配命令，以获取新的确认提示。"
+        )
 
     if pending.action == "match_join":
         try:
@@ -478,8 +483,11 @@ async def _finish_confirm(
         except SpgError as error:
             text = _error_text(error)
             if error.code == "error.need_consent":
-                consent = remember_confirm(uid, "consent", 0)
-                text = _consent_text(consent.token)
+                consent = remember_confirm(uid, "consent_retry", 0)
+                text = (
+                    _consent_text(consent.token)
+                    + "\n同意后请重新粘贴邀请或重新发送匹配命令，以获取新的确认提示。"
+                )
             await confirm.finish(text)
         await confirm.finish(await _after_join(bot, room, uid))
 
@@ -489,8 +497,11 @@ async def _finish_confirm(
         logger.info(f"spg: {error.code} uid={mask(uid)}")
         text = _error_text(error)
         if error.code == "error.need_consent":
-            consent = remember_confirm(uid, "consent", 0)
-            text = _consent_text(consent.token)
+            consent = remember_confirm(uid, "consent_retry", 0)
+            text = (
+                _consent_text(consent.token)
+                + "\n同意后请重新粘贴邀请或重新发送匹配命令，以获取新的确认提示。"
+            )
         await confirm.finish(text)
     await confirm.finish(
         f"已创建：{room.difficulty_display} · 空位 {room.remaining} · "
