@@ -264,9 +264,17 @@ class MatchService:
 
         await self.ensure_quota(uid)
         now = self.clock()
-        if not await self.store.open_pending_and_charge(
-            room.id, now + self.room_ttl, now, uid, _QUOTA_KIND_OPEN
-        ):
+        outcome = await self.store.open_pending_and_charge(
+            room.id,
+            now + self.room_ttl,
+            now,
+            uid,
+            _QUOTA_KIND_OPEN,
+            CONSENT_VERSION,
+        )
+        if outcome == "need_consent":
+            raise SpgError("error.need_consent")
+        if outcome != "ok":
             raise SpgError("error.not_pending")
         room.status = RoomStatus.OPEN
         room.expires_at = now + self.room_ttl

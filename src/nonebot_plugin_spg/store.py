@@ -433,10 +433,16 @@ class Store:
         now: datetime,
         uid: str,
         kind: str,
-    ) -> bool:
-        """同一事务内把 PENDING 房置为 OPEN 并记一次配额，二者一起提交。"""
+        consent_version: str,
+    ) -> str:
+        """同事务校验同意、置 OPEN 并记配额；返回 ok/not_pending/need_consent。"""
 
-        def op(conn: sqlite3.Connection) -> bool:
+        def op(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT version FROM consent WHERE uid = ?", (uid,)
+            ).fetchone()
+            if row is None or row["version"] != consent_version:
+                return "need_consent"
             cursor = conn.execute(
                 "UPDATE room SET status = ?, expires_at = ? "
                 "WHERE id = ? AND status = ? AND expires_at > ?",
@@ -449,13 +455,13 @@ class Store:
                 ),
             )
             if cursor.rowcount != 1:
-                return False
+                return "not_pending"
             conn.execute(
                 "INSERT INTO quota (uid, kind, room_id, created_at) "
                 "VALUES (?, ?, ?, ?)",
                 (uid, kind, room_id, _iso(now)),
             )
-            return True
+            return "ok"
 
         return await self._run(op)
 

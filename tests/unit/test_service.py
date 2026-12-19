@@ -148,6 +148,19 @@ def test_confirm_rejected_after_pending_deadline(env):
     assert env.run(env.service.quota_used("10001")) == 0
 
 
+def test_confirm_requires_current_consent(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    env.run(env.store.forget_user("10001"))
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.confirm("10001", room.id))
+    assert code_of(error) == "error.need_consent"
+    assert env.run(env.service.quota_used("10001")) == 0
+    after = env.run(env.store.get_room(room.id))
+    assert after is not None
+    assert after.status is RoomStatus.PENDING
+
+
 def test_cancel_pending_closes_unconfirmed_room(env):
     env.run(_consent(env, "10001"))
     room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))

@@ -476,14 +476,22 @@ async def _finish_confirm(
                 origin_parent=event_parent_id(event, bot),
             )
         except SpgError as error:
-            await confirm.finish(_error_text(error))
+            text = _error_text(error)
+            if error.code == "error.need_consent":
+                consent = remember_confirm(uid, "consent", 0)
+                text = _consent_text(consent.token)
+            await confirm.finish(text)
         await confirm.finish(await _after_join(bot, room, uid))
 
     try:
         room = await service.confirm(uid, pending.room_id)
     except SpgError as error:
         logger.info(f"spg: {error.code} uid={mask(uid)}")
-        await confirm.finish(_error_text(error))
+        text = _error_text(error)
+        if error.code == "error.need_consent":
+            consent = remember_confirm(uid, "consent", 0)
+            text = _consent_text(consent.token)
+        await confirm.finish(text)
     await confirm.finish(
         f"已创建：{room.difficulty_display} · 空位 {room.remaining} · "
         f"房号 {room.code}\n"
