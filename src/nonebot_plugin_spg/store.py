@@ -136,21 +136,17 @@ _MIGRATIONS: list[str] = [
     """
     ALTER TABLE member ADD COLUMN origin_parent TEXT;
     """,
-    """
-    UPDATE room SET host_uid = 'OneBot V11|' || host_uid
-        WHERE instr(host_uid, '|') = 0;
-    UPDATE member SET uid = 'OneBot V11|' || uid
-        WHERE instr(uid, '|') = 0;
-    UPDATE consent SET uid = 'OneBot V11|' || uid
-        WHERE instr(uid, '|') = 0;
-    UPDATE quota SET uid = 'OneBot V11|' || uid
-        WHERE instr(uid, '|') = 0;
-    UPDATE report SET reporter_uid = 'OneBot V11|' || reporter_uid
-        WHERE instr(reporter_uid, '|') = 0;
-    UPDATE skland_bind SET uid = 'OneBot V11|' || uid
-        WHERE instr(uid, '|') = 0;
-    """,
 ]
+
+_LEGACY_UID_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("room", "host_uid"),
+    ("member", "uid"),
+    ("consent", "uid"),
+    ("quota", "uid"),
+    ("report", "reporter_uid"),
+    ("skland_bind", "uid"),
+)
+_IDENTITY_MIGRATION_VERSION: int = len(_MIGRATIONS) + 1
 
 
 def _iso(value: datetime) -> str:
@@ -209,8 +205,11 @@ def _insert_room(conn: sqlite3.Connection, room: Room) -> int:
 
 
 class Store:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, legacy_namespace: str | None = None
+    ) -> None:
         self._path = str(path)
+        self._legacy_namespace = (legacy_namespace or "").strip() or None
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
 
@@ -236,10 +235,52 @@ class Store:
                     f"BEGIN IMMEDIATE;\n{script}\n"
                     f"PRAGMA user_version={index + 1};\nCOMMIT;"
                 )
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == len(_MIGRATIONS):
+                self._apply_identity_migration(conn)
         except Exception:
             conn.close()
             raise
         self._conn = conn
+
+    def _apply_identity_migration(self, conn: sqlite3.Connection) -> None:
+        """把旧版 raw uid 迁移到显式声明的命名空间；来源未声明时拒绝认领。"""
+        raw_counts: dict[str, int] = {}
+        for table, column in _LEGACY_UID_COLUMNS:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE instr({column}, '|') = 0"
+            ).fetchone()
+            if row["n"]:
+                raw_counts[f"{table}.{column}"] = int(row["n"])
+
+        namespace = self._legacy_namespace
+        if namespace is not None and "|" in namespace:
+            raise RuntimeError("SPG_LEGACY_NAMESPACE 不能包含 '|'")
+        if raw_counts and namespace is None:
+            details = ", ".join(f"{key}={count}" for key, count in raw_counts.items())
+            raise RuntimeError(
+                "检测到旧版未带适配器命名空间的用户键，为避免把其他适配器的历史"
+                "数据误归为 OneBot，升级不会自动认领。请先核实旧库只来自单一适配器，"
+                "并设置 SPG_LEGACY_NAMESPACE 为该适配器命名空间（如 OneBot V11）；"
+                f"混合旧库需先手工隔离/迁移。待迁移字段: {details}"
+            )
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if raw_counts and namespace is not None:
+                prefix = f"{namespace}|"
+                for table, column in _LEGACY_UID_COLUMNS:
+                    conn.execute(
+                        f"UPDATE {table} SET {column} = ? || {column} "
+                        f"WHERE instr({column}, '|') = 0",
+                        (prefix,),
+                    )
+            conn.execute(f"PRAGMA user_version={_IDENTITY_MIGRATION_VERSION}")
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     async def close(self) -> None:
         async with self._lock:
@@ -358,21 +399,29 @@ class Store:
         return await self._run(op)
 
     async def list_open(
-        self, difficulty: Difficulty | None = None, limit: int = 5
+        self,
+        difficulty: Difficulty | None = None,
+        limit: int = 5,
+        *,
+        namespace: str | None = None,
     ) -> list[Room]:
         def op(conn: sqlite3.Connection) -> list[Room]:
-            if difficulty is None:
-                rows = conn.execute(
-                    "SELECT * FROM room WHERE status = ? "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (RoomStatus.OPEN.value, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM room WHERE status = ? AND difficulty = ? "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (RoomStatus.OPEN.value, difficulty.value, limit),
-                ).fetchall()
+            conditions = ["status = ?"]
+            params: list[object] = [RoomStatus.OPEN.value]
+            if difficulty is not None:
+                conditions.append("difficulty = ?")
+                params.append(difficulty.value)
+            if namespace is not None:
+                conditions.append("instr(host_uid, '|') > 0")
+                conditions.append("substr(host_uid, 1, instr(host_uid, '|') - 1) = ?")
+                params.append(namespace)
+            params.append(limit)
+            rows = conn.execute(
+                "SELECT * FROM room WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created_at ASC LIMIT ?",
+                params,
+            ).fetchall()
             return [_room_from_row(row) for row in rows]
 
         return await self._run(op)

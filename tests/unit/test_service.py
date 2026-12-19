@@ -266,6 +266,21 @@ def test_same_code_rejected_across_namespaces(env):
     assert code_of(error) == "error.code_in_use"
 
 
+def test_list_open_filters_namespace(env):
+    env.run(_consent(env, "OneBot V11|10001", "Telegram|10002"))
+    onebot = env.run(
+        env.service.create_pending("OneBot V11|10001", "1234", 2, Difficulty.RISK)
+    )
+    env.run(env.service.confirm("OneBot V11|10001", onebot.id))
+    telegram = env.run(
+        env.service.create_pending("Telegram|10002", "5678", 2, Difficulty.RISK)
+    )
+    env.run(env.service.confirm("Telegram|10002", telegram.id))
+
+    opens = env.run(env.service.list_open(namespace="OneBot V11"))
+    assert [room.id for room in opens] == [onebot.id]
+
+
 def test_join_twice_rejected(env):
     env.run(_consent(env, "10001", "10002"))
     room_id = env.run(_open_room(env, "10001", seats=3))

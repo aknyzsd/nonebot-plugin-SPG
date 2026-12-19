@@ -23,7 +23,10 @@ from .commands_spec import CommandSpec, build_spec
 
 spec: CommandSpec = build_spec(plugin_config.spg_roots, plugin_config.spg_actions)
 
-store = Store(get_plugin_data_file("spg.sqlite3"))
+store = Store(
+    get_plugin_data_file("spg.sqlite3"),
+    legacy_namespace=plugin_config.spg_legacy_namespace,
+)
 
 service = MatchService(
     store,

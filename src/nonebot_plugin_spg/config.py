@@ -14,6 +14,9 @@ class Config(BaseModel):
     # 房号：官方邀请链接里是 14 位字母数字，这里放宽到 4-32 位
     spg_room_code_regex: str = r"^[0-9A-Za-z]{4,32}$"
     spg_note_max_len: int = 40
+    # 升级旧库时旧 raw uid 的来源命名空间（确认旧部署只来自单一适配器后填写，
+    # 例如 "OneBot V11"）；留空则遇到旧 raw uid 时拒绝自动认领并报错。
+    spg_legacy_namespace: str = ""
 
     # 生命周期
     spg_room_ttl_minutes: int = 30

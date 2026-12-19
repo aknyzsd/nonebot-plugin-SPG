@@ -425,7 +425,9 @@ class MatchService:
     async def _first_open_room(
         self, uid: str, difficulty: Difficulty | None
     ) -> Room | None:
-        rooms = await self.store.list_open(difficulty, limit=50)
+        rooms = await self.store.list_open(
+            difficulty, limit=50, namespace=_identity_namespace(uid) or None
+        )
         for room in rooms:
             if _identity_namespace(room.host_uid) != _identity_namespace(uid):
                 continue
@@ -440,9 +442,13 @@ class MatchService:
     # ------------------------------------------------------------ 查询
 
     async def list_open(
-        self, difficulty: Difficulty | None = None, limit: int = 5
+        self,
+        difficulty: Difficulty | None = None,
+        limit: int = 5,
+        *,
+        namespace: str | None = None,
     ) -> list[Room]:
-        return await self.store.list_open(difficulty, limit)
+        return await self.store.list_open(difficulty, limit, namespace=namespace)
 
     async def status(self, uid: str) -> UserStatus:
         hosted = await self._host_rooms(uid)

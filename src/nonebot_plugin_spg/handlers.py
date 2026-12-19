@@ -868,7 +868,7 @@ async def _board(
 ) -> str:
     if not board_cooldown_ok(group_key):
         return ""
-    opens = await service.list_open(limit=50)
+    opens = await service.list_open(limit=50, namespace=split_identity(uid)[0] or None)
     return board_text(len(opens))
 
 
