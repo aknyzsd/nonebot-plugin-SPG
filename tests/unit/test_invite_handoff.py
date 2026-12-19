@@ -298,7 +298,7 @@ async def test_reissue_open_prompt_skips_while_confirm_in_progress(monkeypatch):
     from nonebot_plugin_spg import runtime
 
     monkeypatch.setattr(runtime, "_pending", {})
-    monkeypatch.setattr(runtime, "_confirm_in_progress", {"u1"})
+    monkeypatch.setattr(runtime, "_confirm_in_progress", {"u1": 1})
     monkeypatch.setattr(handlers, "_invite_locks", {})
     pending = runtime.remember_confirm("u1", "open", 7)
     now = datetime.now(timezone.utc)

@@ -1039,7 +1039,11 @@ def _nickname(event: Event) -> str:
 async def _resolve_room(raw: str, namespace: str | None = None) -> Room | None:
     if raw.isdigit():
         room = await service.store.get_room(int(raw))
-        if room is not None and room.status.active:
+        if (
+            room is not None
+            and room.status.active
+            and (namespace is None or split_identity(room.host_uid)[0] == namespace)
+        ):
             return room
     return await service.store.find_active_by_code(raw, namespace=namespace)
 

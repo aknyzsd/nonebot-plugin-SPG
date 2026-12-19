@@ -50,7 +50,7 @@ class PendingConfirm:
 
 
 _pending: dict[str, PendingConfirm] = {}
-_confirm_in_progress: set[str] = set()
+_confirm_in_progress: dict[str, int] = {}
 _group_state: dict[str, dict[str, object]] = {}
 
 
@@ -95,15 +95,19 @@ def take_confirm_if(
 
 
 def mark_confirm_in_progress(uid: str) -> None:
-    _confirm_in_progress.add(uid)
+    _confirm_in_progress[uid] = _confirm_in_progress.get(uid, 0) + 1
 
 
 def clear_confirm_in_progress(uid: str) -> None:
-    _confirm_in_progress.discard(uid)
+    remaining = _confirm_in_progress.get(uid, 0) - 1
+    if remaining > 0:
+        _confirm_in_progress[uid] = remaining
+    else:
+        _confirm_in_progress.pop(uid, None)
 
 
 def confirm_in_progress(uid: str) -> bool:
-    return uid in _confirm_in_progress
+    return _confirm_in_progress.get(uid, 0) > 0
 
 
 def bump_confirm_generation(

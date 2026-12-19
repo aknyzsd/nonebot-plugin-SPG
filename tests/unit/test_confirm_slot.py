@@ -11,6 +11,17 @@ if TYPE_CHECKING:
 from nonebot_plugin_spg import runtime, handlers
 
 
+def test_confirm_in_progress_uses_counter(monkeypatch):
+    monkeypatch.setattr(runtime, "_confirm_in_progress", {})
+    runtime.mark_confirm_in_progress("u1")
+    runtime.mark_confirm_in_progress("u1")
+    assert runtime.confirm_in_progress("u1") is True
+    runtime.clear_confirm_in_progress("u1")
+    assert runtime.confirm_in_progress("u1") is True
+    runtime.clear_confirm_in_progress("u1")
+    assert runtime.confirm_in_progress("u1") is False
+
+
 def test_take_confirm_if_ignores_other_room(monkeypatch):
     monkeypatch.setattr(runtime, "_pending", {})
     pending = runtime.remember_confirm("u1", "open", 7)
