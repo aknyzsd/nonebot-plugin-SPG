@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 from helpers import Clock
 from helpers import open_room as _open_room
 
 from nonebot_plugin_spg.model import (
+    Room,
     SpgError,
     Difficulty,
     RoomStatus,
@@ -131,6 +133,71 @@ def test_confirm_then_quota(env):
     assert env.run(env.service.quota_used("10001")) == 1
 
 
+def test_confirm_persists_room_ttl_expiry(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    confirmed = env.run(env.service.confirm("10001", room.id))
+    assert confirmed.expires_at == env.clock.now + env.service.room_ttl
+
+
+def test_confirm_rejected_after_pending_deadline(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    env.clock.advance(minutes=6)
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.confirm("10001", room.id))
+    assert code_of(error) == "error.not_pending"
+    assert env.run(env.service.quota_used("10001")) == 0
+
+
+def test_confirm_requires_current_consent(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    env.run(env.store.forget_user("10001"))
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.confirm("10001", room.id))
+    assert code_of(error) == "error.need_consent"
+    assert env.run(env.service.quota_used("10001")) == 0
+    after = env.run(env.store.get_room(room.id))
+    assert after is not None
+    assert after.status is RoomStatus.PENDING
+
+
+def test_cancel_pending_closes_unconfirmed_room(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+
+    assert env.run(env.service.cancel_pending("10001", room.id)) is True
+    closed = env.run(env.store.get_room(room.id))
+    assert closed is not None
+    assert closed.status is RoomStatus.CLOSED
+
+
+def test_cancel_pending_does_not_close_confirmed_room(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    env.run(env.service.confirm("10001", room.id))
+
+    assert env.run(env.service.cancel_pending("10001", room.id)) is False
+    after = env.run(env.store.get_room(room.id))
+    assert after is not None
+    assert after.status is RoomStatus.OPEN
+    assert env.run(env.service.quota_used("10001")) == 1
+
+
+def test_open_pending_does_not_reopen_closed_room(env):
+    env.run(_consent(env, "10001"))
+    room = env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
+    assert env.run(env.service.cancel_pending("10001", room.id)) is True
+
+    assert (
+        env.run(env.store.open_pending(room.id, env.clock.now, env.clock.now)) is False
+    )
+    after = env.run(env.store.get_room(room.id))
+    assert after is not None
+    assert after.status is RoomStatus.CLOSED
+
+
 def test_pending_is_exclusive(env):
     env.run(_consent(env, "10001"))
     env.run(env.service.create_pending("10001", "123456", 2, Difficulty.RISK))
@@ -162,12 +229,106 @@ def test_join_and_full(env):
     assert [member.uid for member in members] == ["10002"]
 
 
+def test_join_stores_origin_parent(env):
+    env.run(_consent(env, "10001", "10002"))
+    room_id = env.run(_open_room(env, "10001", seats=2))
+    env.run(env.service.join("10002", room_id, "凯尔希", origin_parent="island-id"))
+    members = env.run(env.service.roster(room_id))
+    assert members[0].origin_parent == "island-id"
+
+
 def test_join_own_room_rejected(env):
     env.run(_consent(env, "10001"))
     room_id = env.run(_open_room(env, "10001"))
     with pytest.raises(SpgError) as error:
         env.run(env.service.join("10001", room_id, "阿米娅"))
     assert code_of(error) == "error.join_own"
+
+
+def test_join_rejects_other_namespace(env):
+    env.run(_consent(env, "OneBot V11|10001", "Telegram|10002"))
+    room = env.run(
+        env.service.create_pending("OneBot V11|10001", "123456", 2, Difficulty.RISK)
+    )
+    env.run(env.service.confirm("OneBot V11|10001", room.id))
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.join("Telegram|10002", room.id, "x"))
+    assert code_of(error) == "error.room_not_open"
+
+
+def test_same_code_rejected_across_namespaces(env):
+    env.run(_consent(env, "OneBot V11|10001", "Telegram|10002"))
+    env.run(
+        env.service.create_pending("OneBot V11|10001", "123456", 2, Difficulty.RISK)
+    )
+    with pytest.raises(SpgError) as error:
+        env.run(
+            env.service.create_pending("Telegram|10002", "123456", 2, Difficulty.RISK)
+        )
+    assert code_of(error) == "error.code_in_use"
+
+
+def test_list_open_filters_namespace(env):
+    env.run(_consent(env, "OneBot V11|10001", "Telegram|10002"))
+    onebot = env.run(
+        env.service.create_pending("OneBot V11|10001", "1234", 2, Difficulty.RISK)
+    )
+    env.run(env.service.confirm("OneBot V11|10001", onebot.id))
+    telegram = env.run(
+        env.service.create_pending("Telegram|10002", "5678", 2, Difficulty.RISK)
+    )
+    env.run(env.service.confirm("Telegram|10002", telegram.id))
+
+    opens = env.run(env.service.list_open(namespace="OneBot V11"))
+    assert [room.id for room in opens] == [onebot.id]
+
+
+def test_stale_consent_room_not_joinable_and_reconciled(env):
+    env.run(_consent(env, "10001", "10002"))
+    now = env.clock.now
+    stale_id = env.run(
+        env.store.add_room(
+            Room(
+                id=0,
+                code="9999",
+                difficulty=Difficulty.RISK,
+                seats=2,
+                filled=0,
+                host_uid="10001",
+                status=RoomStatus.OPEN,
+                created_at=now,
+                expires_at=now + timedelta(minutes=30),
+                consent_version="old",
+            )
+        )
+    )
+    with pytest.raises(SpgError) as error:
+        env.run(env.service.join("10002", stale_id, "x"))
+    assert code_of(error) == "error.room_not_open"
+    after = env.run(env.store.get_room(stale_id))
+    assert after is not None
+    assert after.status is RoomStatus.CLOSED
+
+    stale_pending = env.run(
+        env.store.add_room(
+            Room(
+                id=0,
+                code="old1",
+                difficulty=Difficulty.RISK,
+                seats=2,
+                filled=0,
+                host_uid="10001",
+                status=RoomStatus.PENDING,
+                created_at=now,
+                expires_at=now + timedelta(minutes=5),
+                consent_version="old",
+            )
+        )
+    )
+    assert env.run(env.service.reconcile_consent_version()) == 1
+    pending_after = env.run(env.store.get_room(stale_pending))
+    assert pending_after is not None
+    assert pending_after.status is RoomStatus.CLOSED
 
 
 def test_join_twice_rejected(env):

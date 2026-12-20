@@ -133,7 +133,20 @@ _MIGRATIONS: list[str] = [
         bound_at TEXT NOT NULL
     );
     """,
+    """
+    ALTER TABLE member ADD COLUMN origin_parent TEXT;
+    """,
 ]
+
+_LEGACY_UID_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("room", "host_uid"),
+    ("member", "uid"),
+    ("consent", "uid"),
+    ("quota", "uid"),
+    ("report", "reporter_uid"),
+    ("skland_bind", "uid"),
+)
+_IDENTITY_MIGRATION_VERSION: int = len(_MIGRATIONS) + 1
 
 
 def _iso(value: datetime) -> str:
@@ -160,9 +173,43 @@ def _room_from_row(row: sqlite3.Row) -> Room:
     )
 
 
+def _insert_room(conn: sqlite3.Connection, room: Room) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO room (
+            code, difficulty, difficulty_text, invite_text,
+            seats, filled, host_uid, status, created_at, expires_at,
+            note, origin_group, consent_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            room.code,
+            room.difficulty.value,
+            room.difficulty_text,
+            room.invite_text,
+            room.seats,
+            room.filled,
+            room.host_uid,
+            room.status.value,
+            _iso(room.created_at),
+            _iso(room.expires_at),
+            room.note,
+            room.origin_group,
+            room.consent_version,
+        ),
+    )
+    rowid = cursor.lastrowid
+    if rowid is None:  # pragma: no cover - INSERT 成功时 sqlite 一定给 id
+        raise RuntimeError("sqlite 未返回 lastrowid")
+    return int(rowid)
+
+
 class Store:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(
+        self, path: str | Path, *, legacy_namespace: str | None = None
+    ) -> None:
         self._path = str(path)
+        self._legacy_namespace = (legacy_namespace or "").strip() or None
         self._conn: sqlite3.Connection | None = None
         self._lock = asyncio.Lock()
 
@@ -177,14 +224,63 @@ class Store:
             return
         conn = sqlite3.connect(self._path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA foreign_keys=ON")
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-        for index, script in enumerate(_MIGRATIONS[version:], start=version):
-            conn.executescript(script)
-            conn.execute(f"PRAGMA user_version={index + 1}")
-        conn.commit()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            for index, script in enumerate(_MIGRATIONS[version:], start=version):
+                # executescript 会隐式提交；把 schema 变更与版本标记放进同一显式事务，
+                # 避免 ALTER 已生效但 user_version 未更新时重启重放失败。
+                conn.executescript(
+                    f"BEGIN IMMEDIATE;\n{script}\n"
+                    f"PRAGMA user_version={index + 1};\nCOMMIT;"
+                )
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == len(_MIGRATIONS):
+                self._apply_identity_migration(conn)
+        except Exception:
+            conn.close()
+            raise
         self._conn = conn
+
+    def _apply_identity_migration(self, conn: sqlite3.Connection) -> None:
+        """把旧版 raw uid 迁移到显式声明的命名空间；来源未声明时拒绝认领。"""
+        raw_counts: dict[str, int] = {}
+        for table, column in _LEGACY_UID_COLUMNS:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS n FROM {table} WHERE instr({column}, '|') = 0"
+            ).fetchone()
+            if row["n"]:
+                raw_counts[f"{table}.{column}"] = int(row["n"])
+
+        namespace = self._legacy_namespace
+        if namespace is not None and "|" in namespace:
+            raise RuntimeError("SPG_LEGACY_NAMESPACE 不能包含 '|'")
+        if raw_counts and namespace is None:
+            details = ", ".join(f"{key}={count}" for key, count in raw_counts.items())
+            raise RuntimeError(
+                "检测到旧版未带适配器命名空间的用户键，为避免把其他适配器的历史"
+                "数据误归为 OneBot，升级不会自动认领。请先核实旧库只来自单一适配器，"
+                "并设置 SPG_LEGACY_NAMESPACE 为该适配器命名空间（如 OneBot V11）；"
+                f"混合旧库需先手工隔离/迁移。待迁移字段: {details}"
+            )
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if raw_counts and namespace is not None:
+                prefix = f"{namespace}|"
+                for table, column in _LEGACY_UID_COLUMNS:
+                    conn.execute(
+                        f"UPDATE {table} SET {column} = ? || {column} "
+                        f"WHERE instr({column}, '|') = 0",
+                        (prefix,),
+                    )
+            conn.execute(f"PRAGMA user_version={_IDENTITY_MIGRATION_VERSION}")
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
 
     async def close(self) -> None:
         async with self._lock:
@@ -201,7 +297,23 @@ class Store:
 
     async def _run(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         async with self._lock:
-            return await asyncio.to_thread(lambda: self._run_blocking(fn))
+            worker = asyncio.create_task(
+                asyncio.to_thread(lambda: self._run_blocking(fn))
+            )
+            try:
+                return await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # 取消调用方不能提前释放锁，否则 close() 可能在 worker 收尾前关连接。
+                while not worker.done():
+                    try:
+                        await asyncio.shield(worker)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                if worker.done() and not worker.cancelled():
+                    worker.exception()
+                raise
 
     def _run_blocking(self, fn: Callable[[sqlite3.Connection], T]) -> T:
         conn = self._db()
@@ -217,34 +329,37 @@ class Store:
 
     async def add_room(self, room: Room) -> int:
         def op(conn: sqlite3.Connection) -> int:
-            cursor = conn.execute(
-                """
-                INSERT INTO room (
-                    code, difficulty, difficulty_text, invite_text,
-                    seats, filled, host_uid, status, created_at, expires_at,
-                    note, origin_group, consent_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    room.code,
-                    room.difficulty.value,
-                    room.difficulty_text,
-                    room.invite_text,
-                    room.seats,
-                    room.filled,
-                    room.host_uid,
-                    room.status.value,
-                    _iso(room.created_at),
-                    _iso(room.expires_at),
-                    room.note,
-                    room.origin_group,
-                    room.consent_version,
-                ),
-            )
-            rowid = cursor.lastrowid
-            if rowid is None:  # pragma: no cover - INSERT 成功时 sqlite 一定给 id
-                raise RuntimeError("sqlite 未返回 lastrowid")
-            return int(rowid)
+            return _insert_room(conn, room)
+
+        return await self._run(op)
+
+    async def try_add_room(self, room: Room) -> tuple[str, int | None]:
+        """在同一事务里检查活跃码/房主占用并插入；返回 (状态, 新房 id)。"""
+        active = (
+            RoomStatus.PENDING.value,
+            RoomStatus.OPEN.value,
+            RoomStatus.FULL.value,
+        )
+
+        def op(conn: sqlite3.Connection) -> tuple[str, int | None]:
+            placeholders = ",".join("?" for _ in active)
+            row = conn.execute(
+                f"SELECT id FROM room WHERE code COLLATE NOCASE = ? "
+                f"AND status IN ({placeholders}) LIMIT 1",
+                (room.code, *active),
+            ).fetchone()
+            if row is not None:
+                return "code_in_use", None
+            rows = conn.execute(
+                "SELECT status FROM room WHERE host_uid = ? AND status IN (?, ?, ?)",
+                (room.host_uid, *active),
+            ).fetchall()
+            statuses = {row["status"] for row in rows}
+            if RoomStatus.PENDING.value in statuses:
+                return "pending_exists", None
+            if statuses & {RoomStatus.OPEN.value, RoomStatus.FULL.value}:
+                return "room_exists", None
+            return "ok", _insert_room(conn, room)
 
         return await self._run(op)
 
@@ -255,7 +370,9 @@ class Store:
 
         return await self._run(op)
 
-    async def find_active_by_code(self, code: str) -> Room | None:
+    async def find_active_by_code(
+        self, code: str, namespace: str | None = None
+    ) -> Room | None:
         active = (
             RoomStatus.PENDING.value,
             RoomStatus.OPEN.value,
@@ -264,31 +381,47 @@ class Store:
 
         def op(conn: sqlite3.Connection) -> Room | None:
             placeholders = ",".join("?" for _ in active)
-            row = conn.execute(
+            sql = (
                 f"SELECT * FROM room WHERE code COLLATE NOCASE = ? "
-                f"AND status IN ({placeholders}) ORDER BY id DESC LIMIT 1",
-                (code, *active),
-            ).fetchone()
+                f"AND status IN ({placeholders})"
+            )
+            params: list[object] = [code, *active]
+            if namespace is not None:
+                sql += (
+                    " AND instr(host_uid, '|') > 0"
+                    " AND substr(host_uid, 1, instr(host_uid, '|') - 1) = ?"
+                )
+                params.append(namespace)
+            sql += " ORDER BY id DESC LIMIT 1"
+            row = conn.execute(sql, params).fetchone()
             return _room_from_row(row) if row is not None else None
 
         return await self._run(op)
 
     async def list_open(
-        self, difficulty: Difficulty | None = None, limit: int = 5
+        self,
+        difficulty: Difficulty | None = None,
+        limit: int = 5,
+        *,
+        namespace: str | None = None,
     ) -> list[Room]:
         def op(conn: sqlite3.Connection) -> list[Room]:
-            if difficulty is None:
-                rows = conn.execute(
-                    "SELECT * FROM room WHERE status = ? "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (RoomStatus.OPEN.value, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM room WHERE status = ? AND difficulty = ? "
-                    "ORDER BY created_at ASC LIMIT ?",
-                    (RoomStatus.OPEN.value, difficulty.value, limit),
-                ).fetchall()
+            conditions = ["status = ?"]
+            params: list[object] = [RoomStatus.OPEN.value]
+            if difficulty is not None:
+                conditions.append("difficulty = ?")
+                params.append(difficulty.value)
+            if namespace is not None:
+                conditions.append("instr(host_uid, '|') > 0")
+                conditions.append("substr(host_uid, 1, instr(host_uid, '|') - 1) = ?")
+                params.append(namespace)
+            params.append(limit)
+            rows = conn.execute(
+                "SELECT * FROM room WHERE "
+                + " AND ".join(conditions)
+                + " ORDER BY created_at ASC LIMIT ?",
+                params,
+            ).fetchall()
             return [_room_from_row(row) for row in rows]
 
         return await self._run(op)
@@ -308,6 +441,97 @@ class Store:
                 )
 
         await self._run(op)
+
+    async def close_stale_consent_rooms(self, consent_version: str) -> int:
+        """关闭所有仍活跃但同意版本已过期的房间；返回关闭数量。"""
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.execute(
+                "UPDATE room SET status = ? WHERE status IN (?, ?, ?) "
+                "AND consent_version <> ?",
+                (
+                    RoomStatus.CLOSED.value,
+                    RoomStatus.PENDING.value,
+                    RoomStatus.OPEN.value,
+                    RoomStatus.FULL.value,
+                    consent_version,
+                ),
+            )
+            return cursor.rowcount
+
+        return await self._run(op)
+
+    async def close_pending(self, room_id: int) -> bool:
+        """仅当房间仍为 PENDING 时原子置为 CLOSED；返回是否由本次关闭。"""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE room SET status = ? WHERE id = ? AND status = ?",
+                (RoomStatus.CLOSED.value, room_id, RoomStatus.PENDING.value),
+            )
+            return cursor.rowcount == 1
+
+        return await self._run(op)
+
+    async def open_pending(
+        self, room_id: int, expires_at: datetime, now: datetime
+    ) -> bool:
+        """仅当房间仍为 PENDING 时原子置为 OPEN 并写入新过期时间。"""
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.execute(
+                "UPDATE room SET status = ?, expires_at = ? "
+                "WHERE id = ? AND status = ? AND expires_at > ?",
+                (
+                    RoomStatus.OPEN.value,
+                    _iso(expires_at),
+                    room_id,
+                    RoomStatus.PENDING.value,
+                    _iso(now),
+                ),
+            )
+            return cursor.rowcount == 1
+
+        return await self._run(op)
+
+    async def open_pending_and_charge(
+        self,
+        room_id: int,
+        expires_at: datetime,
+        now: datetime,
+        uid: str,
+        kind: str,
+        consent_version: str,
+    ) -> str:
+        """同事务校验同意、置 OPEN 并记配额；返回 ok/not_pending/need_consent。"""
+
+        def op(conn: sqlite3.Connection) -> str:
+            row = conn.execute(
+                "SELECT version FROM consent WHERE uid = ?", (uid,)
+            ).fetchone()
+            if row is None or row["version"] != consent_version:
+                return "need_consent"
+            cursor = conn.execute(
+                "UPDATE room SET status = ?, expires_at = ? "
+                "WHERE id = ? AND status = ? AND expires_at > ?",
+                (
+                    RoomStatus.OPEN.value,
+                    _iso(expires_at),
+                    room_id,
+                    RoomStatus.PENDING.value,
+                    _iso(now),
+                ),
+            )
+            if cursor.rowcount != 1:
+                return "not_pending"
+            conn.execute(
+                "INSERT INTO quota (uid, kind, room_id, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (uid, kind, room_id, _iso(now)),
+            )
+            return "ok"
+
+        return await self._run(op)
 
     async def bump_filled(self, room_id: int) -> bool:
         """条件自增：只有仍在 OPEN 且未满时才成功。"""
@@ -368,13 +592,15 @@ class Store:
     async def add_member(self, member: Member) -> bool:
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.execute(
-                "INSERT OR IGNORE INTO member (room_id, uid, display_name, joined_at) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO member "
+                "(room_id, uid, display_name, joined_at, origin_parent) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     member.room_id,
                     member.uid,
                     member.display_name,
                     _iso(member.joined_at),
+                    member.origin_parent,
                 ),
             )
             return cursor.rowcount == 1
@@ -402,6 +628,7 @@ class Store:
                     uid=row["uid"],
                     display_name=row["display_name"],
                     joined_at=datetime.fromisoformat(row["joined_at"]),
+                    origin_parent=row["origin_parent"],
                 )
                 for row in rows
             ]
@@ -536,6 +763,36 @@ class Store:
             )
 
         await self._run(op)
+
+    async def add_binding(
+        self,
+        uid: str,
+        account_hash: str,
+        at: datetime,
+        *,
+        consent_version: str,
+        should_commit: Callable[[], bool] | None = None,
+    ) -> str:
+        """同意版本有效、未绑定且未取消时写入；返回 ok/bound/need_consent/cancelled。"""
+
+        def op(conn: sqlite3.Connection) -> str:
+            if should_commit is not None and not should_commit():
+                return "cancelled"
+            row = conn.execute(
+                "SELECT version FROM consent WHERE uid = ?", (uid,)
+            ).fetchone()
+            if row is None or row["version"] != consent_version:
+                return "need_consent"
+            if should_commit is not None and not should_commit():
+                return "cancelled"
+            cursor = conn.execute(
+                "INSERT INTO skland_bind (uid, account_hash, bound_at) "
+                "VALUES (?, ?, ?) ON CONFLICT(uid) DO NOTHING",
+                (uid, account_hash, _iso(at)),
+            )
+            return "ok" if cursor.rowcount == 1 else "bound"
+
+        return await self._run(op)
 
     async def delete_binding(self, uid: str) -> bool:
         def op(conn: sqlite3.Connection) -> bool:

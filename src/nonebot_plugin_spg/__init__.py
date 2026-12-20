@@ -29,6 +29,9 @@ _driver = get_driver()
 @_driver.on_startup
 async def _startup() -> None:
     await service.store.connect()
+    closed = await service.reconcile_consent_version()
+    if closed:
+        logger.info(f"spg: 已关闭 {closed} 个旧同意版本的活跃房间")
     logger.info("spg: 匹配服务已启动")
 
 
