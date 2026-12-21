@@ -460,19 +460,25 @@ Intent 状态与操作：
   关系而不是明文私钥；重启/私钥丢失后旧密文应丢弃并重新发布/检索。
 
 **Intent 外层封装**（加入方 → 发布方）：针对 offer 公钥调用
-`SealBase(recipient_pk, info, aad, plaintext)`：
+`SealBase(recipient_pk, info, plaintext)`（aad 固定为空字节串）：
 
 ```text
-info = aad = ASCII("SPG-CBM/1 intent") || 0x00 || ASCII(offer_id)
-enc, ciphertext = SealBase(offer_pk, info, aad, plaintext)
+info = ASCII("SPG-CBM/1 intent") || 0x00 || ASCII(offer_id)
+enc, ciphertext = SealBase(offer_pk, info, plaintext)
 ```
 
 **Accept 回复封装**（发布方 → 加入方）：针对 intent 明文中的 `reply_key`：
 
 ```text
-info = aad = ASCII("SPG-CBM/1 accept") || 0x00 || ASCII(intent_id)
-enc, ciphertext = SealBase(reply_key, info, aad, plaintext)
+info = ASCII("SPG-CBM/1 accept") || 0x00 || ASCII(intent_id)
+enc, ciphertext = SealBase(reply_key, info, plaintext)
 ```
+
+本版 HPKE 的 `aad` 固定为空字节串；上下文绑定由 `info` 承担：它进入 HPKE 密钥调度，
+不随包传输，双方必须提供完全相同的值，否则解封失败。库的 `SealBase` 返回值若把
+`enc` 与 `ciphertext` 拼在一起（如 `cryptography` 的 `Suite.encrypt`），线格式必须
+拆成 `hpke.enc`（前 32 字节）和 `hpke.ciphertext`（其余）两个字段。`0x00` 表示一个字面
+空字节，`offer_id`/`intent_id` 按 ASCII 编码。
 
 join 方用自己保存的该 intent 回复私钥和收到的 `intent.accepted.hpke` 解封；发布方
 用 offer 私钥解封 `intent.created.data.hpke`。AEAD 认证失败/上下文不符必须丢弃
@@ -514,7 +520,7 @@ join 方用自己保存的该 intent 回复私钥和收到的 `intent.accepted.h
   "type":"join_response",
   "room":{
     "invite_text":"<整条游戏邀请原文，1–512 字符>",
-    "code":"<符合本地房号正则的房号，1–64 字符>",
+    "code":"<符合本地房号正则的房号，默认 4–32 位字母数字>",
     "difficulty":"risk",
     "note":"<可选，0–40 字符>"
   },
