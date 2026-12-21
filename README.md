@@ -21,7 +21,7 @@ _明日方舟「卫戍协议」找队友插件，私聊匹配、私聊换联系�
 
 - [x] alconna全平台适配：收发层已切换到 UniMessage / Target / message_recall（解析层仍为自研 spec，OneBot 优先）
 
-- [] 跨bot同步房间匹配（涉及隐私问题还要用中心服务器，鸽v2吧）
+- [ ] 跨 bot 匹配：[SPG-CBM/1 协议规范](docs/protocol-spg-cbm-1.md) · [客户端实施计划](docs/plan-cross-bot-client.md)（协议已定稿，尚未实现）
 
 ## 所有命令仅限私聊触发！你也不想在千人大群里公开自己uid吧:D 不过依旧需要注意隐私问题
 
